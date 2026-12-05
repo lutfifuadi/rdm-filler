@@ -18,7 +18,8 @@ data = [
         "NIK_AYAH": "3273162212740001",
         "NAMA_IBU": "YULI HASTUTI",
         "NIK_IBU": "3204065607810012",
-        "HP": "6283100818650"
+        "HP": "6283100818650",
+        "CATATAN_WALI_KELAS": "Siswa teladan, rajin belajar"
     },
     {
         "NIS": "1311327300010002",
@@ -34,7 +35,8 @@ data = [
         "NIK_AYAH": "3204061234560001",
         "NAMA_IBU": "IBU TEST",
         "NIK_IBU": "3204061234560002",
-        "HP": "6282198214950"
+        "HP": "6282198214950",
+        "CATATAN_WALI_KELAS": "Perlu bimbingan khusus Matematika"
     },
     {
         "NIS": "1311327300010003",
@@ -50,7 +52,8 @@ data = [
         "NIK_AYAH": "3204061234560004",
         "NAMA_IBU": "SRI WAHYUNI",
         "NIK_IBU": "3204061234560005",
-        "HP": "6281234567890"
+        "HP": "6281234567890",
+        "CATATAN_WALI_KELAS": "Aktif di ekstrakurikuler Pramuka"
     }
 ]
 

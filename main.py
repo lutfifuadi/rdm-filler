@@ -95,7 +95,7 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "sakit": ["sakit", "s"],
     "ijin": ["ijin", "izin", "i"],
     "alpa": ["alpa", "alpha", "tanpa keterangan", "a"],
-    "catatan": ["catatan", "catatan wali kelas", "catatan_walas", "keterangan"],
+    "catatan": ["catatan", "catatan wali kelas", "catatan_wali_kelas", "catatan_walas", "keterangan"],
 }
 
 

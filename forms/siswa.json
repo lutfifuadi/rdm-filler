@@ -91,6 +91,12 @@
       "selector": "input[name=\"nik_ibu\"]",
       "type": "text",
       "required": false
+    },
+    "catatan_wali_kelas": {
+      "label": "Catatan Wali Kelas",
+      "selector": "textarea[name=\"catatan_wali_kelas\"], textarea[placeholder*=\"Catatan\" i]",
+      "type": "textarea",
+      "required": false
     }
   },
   "buttons": {
