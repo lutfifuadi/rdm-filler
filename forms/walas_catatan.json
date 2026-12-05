@@ -1,0 +1,24 @@
+{
+  "name": "walas_catatan",
+  "description": "Wali Kelas - Input Catatan Wali Kelas",
+  "mode": "walas",
+  "url": "http://127.0.0.1:8080/apps/guru/walas/catatan",
+  "container": ".c-body",
+  "fields": {
+    "nisn": {
+      "label": "NISN",
+      "type": "text",
+      "required": true
+    },
+    "catatan": {
+      "label": "Catatan Wali Kelas",
+      "type": "textarea",
+      "required": true
+    }
+  },
+  "buttons": {
+    "submit": ".c-body button[type=\"submit\"]:has-text(\"Simpan\")"
+  },
+  "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil"],
+  "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal"]
+}

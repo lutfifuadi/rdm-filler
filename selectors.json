@@ -1,0 +1,27 @@
+{
+  "form": {
+    "container": "form#form_siswa, form[id*='siswa']",
+    "fields": {
+      "nis": "input[name=\"nis\"], input[placeholder*=\"NIS\" i]",
+      "nisn": "input[name=\"nisn\"], input[placeholder*=\"NISN\" i]",
+      "nik": "input[name=\"nik\"], input[placeholder*=\"NIK\" i]",
+      "nama": "input[name=\"nama\"], input[placeholder*=\"Nama\" i]",
+      "tgl_lahir": "input[name=\"tgl_lahir\"], input[type=\"date\"]",
+      "tempat_lahir": "input[name=\"tempat_lahir\"]",
+      "jk": "select[name=\"jk\"], select[name=\"jenis_kelamin\"]",
+      "alamat": "textarea[name=\"alamat\"]",
+      "hp": "input[name=\"hp\"]",
+      "rombel": "input[name=\"rombel\"]",
+      "nama_ayah": "input[name=\"nama_ayah\"]",
+      "nik_ayah": "input[name=\"nik_ayah\"]",
+      "nama_ibu": "input[name=\"nama_ibu\"]",
+      "nik_ibu": "input[name=\"nik_ibu\"]"
+    },
+    "buttons": {
+      "submit": "button[type=\"submit\"], button:has-text(\"Simpan\")",
+      "cancel": "button:has-text(\"Batal\")"
+    },
+    "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil"],
+    "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal"]
+  }
+}

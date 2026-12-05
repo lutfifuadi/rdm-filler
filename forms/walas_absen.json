@@ -1,0 +1,34 @@
+{
+  "name": "walas_absen",
+  "description": "Wali Kelas - Input Absen Siswa (Sakit, Ijin, Alpa)",
+  "mode": "walas",
+  "url": "http://127.0.0.1:8080/apps/guru/walas/absen",
+  "container": ".c-body",
+  "fields": {
+    "nisn": {
+      "label": "NISN",
+      "type": "text",
+      "required": true
+    },
+    "sakit": {
+      "label": "Sakit",
+      "type": "number",
+      "required": false
+    },
+    "ijin": {
+      "label": "Ijin",
+      "type": "number",
+      "required": false
+    },
+    "alpa": {
+      "label": "Alpa",
+      "type": "number",
+      "required": false
+    }
+  },
+  "buttons": {
+    "submit": ".c-body button[type=\"submit\"]:has-text(\"Simpan\")"
+  },
+  "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil"],
+  "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal"]
+}

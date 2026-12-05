@@ -1,0 +1,24 @@
+{
+  "name": "nilai_multi_kelas",
+  "description": "Input Nilai Guru Multi-Kelas (Sumatif & SAS)",
+  "mode": "guru_multi",
+  "url": "http://127.0.0.1:8080/apps/guru/dashboard",
+  "container": ".c-body",
+  "fields": {
+    "kelas": {
+      "label": "Kelas",
+      "type": "text",
+      "required": true
+    },
+    "nisn": {
+      "label": "NISN",
+      "type": "text",
+      "required": true
+    }
+  },
+  "buttons": {
+    "submit": "button[type=\"submit\"]"
+  },
+  "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil"],
+  "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal"]
+}

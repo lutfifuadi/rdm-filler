@@ -1,0 +1,96 @@
+{
+  "name": "absensi",
+  "description": "Form Input Absensi Siswa",
+  "url": "http://127.0.0.1:8080/proktor/absensi/tambah",
+  "container": "form#form_absensi, form[id*='absensi']",
+  "fields": {
+    "tanggal": {
+      "label": "Tanggal",
+      "selector": "input[name=\"tanggal\"], input[type=\"date\"]",
+      "type": "date",
+      "required": true
+    },
+    "tahun_ajaran": {
+      "label": "Tahun Ajaran",
+      "selector": "select[name=\"tahun_ajaran\"]",
+      "type": "select",
+      "required": true
+    },
+    "semester": {
+      "label": "Semester",
+      "selector": "select[name=\"semester\"]",
+      "type": "select",
+      "required": true,
+      "options": {
+        "1": "Ganjil",
+        "2": "Genap"
+      }
+    },
+    "rombel": {
+      "label": "Rombel/Kelas",
+      "selector": "select[name=\"rombel\"]",
+      "type": "select",
+      "required": true
+    },
+    "mapel": {
+      "label": "Mata Pelajaran",
+      "selector": "select[name=\"mapel\"]",
+      "type": "select",
+      "required": false
+    },
+    "jam_ke": {
+      "label": "Jam Ke",
+      "selector": "select[name=\"jam_ke\"]",
+      "type": "select",
+      "required": false,
+      "options": {
+        "1": "Jam Ke-1",
+        "2": "Jam Ke-2",
+        "3": "Jam Ke-3",
+        "4": "Jam Ke-4",
+        "5": "Jam Ke-5",
+        "6": "Jam Ke-6",
+        "7": "Jam Ke-7",
+        "8": "Jam Ke-8"
+      }
+    },
+    "nis": {
+      "label": "NIS Siswa",
+      "selector": "input[name=\"nis\"]",
+      "type": "text",
+      "required": true
+    },
+    "nama_siswa": {
+      "label": "Nama Siswa",
+      "selector": "input[name=\"nama_siswa\"]",
+      "type": "text",
+      "required": false,
+      "readonly": true
+    },
+    "status": {
+      "label": "Status Kehadiran",
+      "selector": "select[name=\"status\"]",
+      "type": "select",
+      "required": true,
+      "options": {
+        "H": "Hadir",
+        "S": "Sakit",
+        "I": "Izin",
+        "A": "Alpa",
+        "C": "Cuti"
+      }
+    },
+    "keterangan": {
+      "label": "Keterangan",
+      "selector": "textarea[name=\"keterangan\"]",
+      "type": "textarea",
+      "required": false
+    }
+  },
+  "buttons": {
+    "submit": "button[type=\"submit\"], button:has-text(\"Simpan\")",
+    "cancel": "button:has-text(\"Batal\")"
+  },
+  "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil", "text=tersimpan"],
+  "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal", "text=Error"]
+}

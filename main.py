@@ -1,0 +1,2013 @@
+#!/usr/bin/env python3
+"""
+RDM Universal Form Filler - Generic automation for any form type
+Supports: siswa, guru, nilai, absensi, dan form custom lainnya
+"""
+
+import asyncio
+import json
+import csv
+import argparse
+import sys
+from pathlib import Path
+from typing import Dict, List, Any, Optional
+from playwright.async_api import async_playwright
+from dotenv import load_dotenv
+import os
+import re
+import time
+from datetime import datetime
+
+# Resolve base directory (supports both normal Python and PyInstaller frozen exe)
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent
+
+# Load environment variables (override=True so .env USERNAME overrides Windows USERNAME)
+load_dotenv(dotenv_path=BASE_DIR / ".env", override=True)
+
+# Configuration from .env
+RDM_URL = os.getenv("RDM_URL", "https://rdm.sekolah.sch.id")
+LOGIN_URL = os.getenv("LOGIN_URL", "https://rdm.sekolah.sch.id/login")
+USERNAME = os.getenv("USERNAME", "admin_rdm_anda")
+PASSWORD = os.getenv("PASSWORD", "password_anda")
+HEADLESS = os.getenv("HEADLESS", "false").lower() == "true"
+SLOW_MO = int(os.getenv("SLOW_MO", "100"))
+TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
+BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
+
+# App metadata
+__version__ = "1.0.0"
+__author__ = "Lutfi Fuadi Majid"
+__organization__ = "Hamiqeis Edukasi Digital"
+__copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
+
+# Persistent browser profile (save login session)
+# Set via .env: PERSISTENT_PROFILE=true untuk aktifkan
+PERSISTENT_PROFILE = os.getenv("PERSISTENT_PROFILE", "false").lower() == "true"
+PROFILE_DIR = os.getenv("PROFILE_DIR", str(BASE_DIR / "browser_profile"))
+
+# Login selectors
+SEL_USER = os.getenv('SEL_USER', 'input[name="username"]')
+SEL_PASS = os.getenv('SEL_PASS', 'input[name="password"]')
+SEL_LOGIN_BTN = os.getenv('SEL_LOGIN_BTN', 'button[type="submit"]')
+SEL_DASHBOARD = os.getenv('SEL_DASHBOARD', '.dashboard, #sidebar, .navbar')
+
+
+class FormDefinition:
+    """Represents a form definition loaded from JSON"""
+    
+    def __init__(self, data: dict):
+        self.name = data["name"]
+        self.description = data["description"]
+        self.mode = data.get("mode", "standard")
+        self.url = data["url"]
+        self.container = data["container"]
+        self.fields = data["fields"]
+        self.buttons = data["buttons"]
+        self.success_indicators = data["success_indicators"]
+        self.error_indicators = data["error_indicators"]
+    
+    def get_field_config(self, field_name: str) -> dict:
+        return self.fields.get(field_name, {})
+    
+    def get_required_fields(self) -> List[str]:
+        return [k for k, v in self.fields.items() if v.get("required", False)]
+
+
+FIELD_ALIASES: Dict[str, List[str]] = {
+    "nis": ["nis", "nis lokal", "nis_lokal"],
+    "nisn": ["nisn"],
+    "nama": ["nama", "nama lengkap", "nama siswa", "nama_siswa"],
+    "nama_siswa": ["nama_siswa", "nama siswa", "nama"],
+    "jk": ["jk", "jenis kelamin", "jenis_kelamin"],
+    "tempat_lahir": ["tempat_lahir", "tempat lahir"],
+    "tgl_lahir": ["tgl_lahir", "tgl lahir", "tgl lahir (dd-mm-yyyy)", "tanggal lahir"],
+    "alamat": ["alamat", "alamat siswa"],
+    "hp": ["hp", "nomor hp", "no hp", "no. hp"],
+    "nama_ayah": ["nama_ayah", "nama ayah"],
+    "nama_ibu": ["nama_ibu", "nama ibu"],
+    "nip": ["nip", "nuptk", "nip/nuptk"],
+    "nilai_angka": ["nilai_angka", "nilai angka", "nilai"],
+    "mapel": ["mapel", "mata pelajaran", "mata_pelajaran"],
+    "tp_lm_ke": ["tp_lm_ke", "tp/lm ke", "tp ke", "sumatif ke"],
+    "sakit": ["sakit", "s"],
+    "ijin": ["ijin", "izin", "i"],
+    "alpa": ["alpa", "alpha", "tanpa keterangan", "a"],
+    "catatan": ["catatan", "catatan wali kelas", "catatan_walas", "keterangan"],
+}
+
+
+def resolve_field_value(row: Dict[str, Any], field_name: str) -> Any:
+    """Resolve a form field value from a row using exact or alias column names."""
+    row_lower = {
+        str(k).strip().lower(): ("" if v is None else v)
+        for k, v in row.items()
+        if k is not None
+    }
+    candidates = [field_name.lower()] + FIELD_ALIASES.get(field_name.lower(), [])
+    for key in candidates:
+        if key in row_lower and str(row_lower[key]).strip() != "":
+            return row_lower[key]
+    return None
+
+
+def normalize_date_value(val: Any) -> str:
+    """Convert dd-mm-yyyy or dd/mm/yyyy into yyyy-mm-dd for HTML date inputs."""
+    text = str(val).strip()
+    m = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$", text)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            return datetime(y, mo, d).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return text
+
+
+class DataLoader:
+    """Load data from CSV/Excel files"""
+    
+    @staticmethod
+    def load_csv(filepath: Path) -> List[Dict[str, Any]]:
+        with open(filepath, 'r', encoding='utf-8') as f:
+            reader = csv.DictReader(f)
+            return list(reader)
+    
+    @staticmethod
+    def _is_rdm_sumatif_template(wb) -> bool:
+        """Detect official RDM Kemenag multi-sheet Sumatif template (SUM 1..SUM 15)."""
+        if any(re.match(r"^sum\s*\d+$", s.strip(), re.IGNORECASE) for s in wb.sheetnames):
+            return True
+        first_ws = wb[wb.sheetnames[0]]
+        for row in first_ws.iter_rows(min_row=1, max_row=6, max_col=8, values_only=True):
+            for val in row:
+                if val is not None and "template nilai sumatif" in str(val).strip().lower():
+                    return True
+        return False
+
+    @staticmethod
+    def _load_rdm_sumatif_workbook(wb) -> List[Dict[str, Any]]:
+        """Parse official RDM Kemenag Sumatif Excel workbook across all SUM sheets."""
+        records: List[Dict[str, Any]] = []
+        loaded_sheets: List[str] = []
+        header_markers = {"no", "id siswa", "nis", "nisn", "nama", "nilai"}
+
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            tp_match = re.search(r"(\d+)", sheet_name)
+            tp_ke = tp_match.group(1) if tp_match else "1"
+
+            kelas_meta = ""
+            mapel_meta = ""
+            materi_meta = ""
+            nama_sumatif_meta = ""
+            kktp_meta = ""
+            header_row_idx: Optional[int] = None
+            headers: List[str] = []
+
+            # Inspect top rows (1..12) for metadata and table header
+            top_rows = list(ws.iter_rows(min_row=1, max_row=12, max_col=12, values_only=True))
+            for r_idx, row in enumerate(top_rows, start=1):
+                cells_lower = {
+                    str(c).strip().lower()
+                    for c in row
+                    if c is not None and str(c).strip() != ""
+                }
+                if len(cells_lower & header_markers) >= 3:
+                    header_row_idx = r_idx
+                    headers = [
+                        str(c).strip() if c is not None else f"col_{i}"
+                        for i, c in enumerate(row)
+                    ]
+                    break
+
+                # Extract metadata label -> first non-empty value to its right on same row
+                for c_idx, cell_val in enumerate(row):
+                    if cell_val is None:
+                        continue
+                    label = str(cell_val).strip().lower().rstrip(":")
+                    if label not in ("nama", "kelas/mapel", "materi", "kktp"):
+                        continue
+                    right_val = ""
+                    for rv in row[c_idx + 1:]:
+                        if rv is not None and str(rv).strip() != "":
+                            right_val = str(rv).strip()
+                            break
+                    if not right_val:
+                        continue
+                    if label == "kelas/mapel":
+                        if "/" in right_val:
+                            k_part, m_part = right_val.split("/", 1)
+                            kelas_meta = k_part.strip()
+                            mapel_meta = m_part.strip()
+                        else:
+                            kelas_meta = right_val
+                    elif label == "materi":
+                        materi_meta = right_val
+                    elif label == "kktp":
+                        kktp_meta = right_val
+                    elif label == "nama":
+                        nama_sumatif_meta = right_val
+
+            if header_row_idx is None:
+                continue
+
+            # Find Nilai column index
+            nilai_idx = None
+            for idx, h in enumerate(headers):
+                if h.strip().lower() in ("nilai", "nilai_angka", "nilai angka"):
+                    nilai_idx = idx
+                    break
+
+            sheet_count = 0
+            for row in ws.iter_rows(min_row=header_row_idx + 1, max_col=len(headers), values_only=True):
+                if all(v is None or str(v).strip() == "" for v in row):
+                    continue
+                if nilai_idx is not None:
+                    n_val = row[nilai_idx] if nilai_idx < len(row) else None
+                    if n_val is None or str(n_val).strip() == "":
+                        continue
+
+                rec: Dict[str, Any] = {}
+                for i, h in enumerate(headers):
+                    val = row[i] if i < len(row) else None
+                    rec[h] = "" if val is None else str(val).strip()
+
+                no_val = str(rec.get("No", "")).strip().lower()
+                if no_val == "contoh":
+                    continue
+
+                if kelas_meta and not str(rec.get("Kelas", "")).strip():
+                    rec["Kelas"] = kelas_meta
+                if mapel_meta and not str(rec.get("Mapel", "")).strip():
+                    rec["Mapel"] = mapel_meta
+                rec["TP/LM Ke"] = tp_ke
+                rec["Materi"] = materi_meta or nama_sumatif_meta or "Capaian Pembelajaran"
+                rec["KKTP"] = kktp_meta or "70"
+                rec["Jenis"] = "Sumatif"
+                records.append(rec)
+                sheet_count += 1
+
+            if sheet_count > 0:
+                loaded_sheets.append(f"{sheet_name} ({sheet_count})")
+
+        if loaded_sheets:
+            print(f"[INFO] Template RDM Sumatif terbaca: {', '.join(loaded_sheets)}")
+        else:
+            print("[WARNING] Template RDM Sumatif terbaca, tetapi belum ada kolom Nilai yang terisi.")
+        return records
+
+    @staticmethod
+    def load_excel(filepath: Path) -> List[Dict[str, Any]]:
+        import openpyxl
+        import pandas as pd
+
+        try:
+            wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
+            try:
+                if DataLoader._is_rdm_sumatif_template(wb):
+                    return DataLoader._load_rdm_sumatif_workbook(wb)
+            finally:
+                wb.close()
+        except Exception as exc:
+            print(f"[WARNING] Pengecekan template RDM dilewati ({exc}), menggunakan pembacaan Excel standar.")
+
+        # Inspect first 10 rows to detect if header is below title rows (e.g. template_nilai.xlsx)
+        raw_df = pd.read_excel(filepath, header=None, nrows=10, dtype=str)
+        header_row = 0
+        header_markers = {"nis", "nis lokal", "nisn", "nama", "nip", "nuptk", "nilai", "kelas", "jenis", "sumatif", "sas"}
+        for idx, row in raw_df.iterrows():
+            cells = {str(c).strip().lower() for c in row.values if not pd.isna(c)}
+            if len(cells & header_markers) >= 2:
+                header_row = int(idx)
+                break
+
+        df = pd.read_excel(filepath, header=header_row, dtype=str)
+        df.columns = [str(c).strip() for c in df.columns]
+        records = []
+        for rec in df.to_dict("records"):
+            cleaned = {k: ("" if pd.isna(v) else v) for k, v in rec.items()}
+            # Skip example rows like "Contoh" in template_guru.xlsx or completely empty rows
+            no_val = str(cleaned.get("No", "")).strip().lower()
+            if no_val == "contoh":
+                continue
+            if all(str(v).strip() == "" for v in cleaned.values()):
+                continue
+            records.append(cleaned)
+        return records
+    
+    @classmethod
+    def load(cls, filepath: Path) -> List[Dict[str, Any]]:
+        ext = filepath.suffix.lower()
+        if ext == '.csv':
+            return cls.load_csv(filepath)
+        elif ext in ('.xlsx', '.xls'):
+            return cls.load_excel(filepath)
+        else:
+            raise ValueError(f"Unsupported file format: {ext}")
+
+
+def format_duration(seconds: float) -> str:
+    """Format duration in seconds into human-readable Indonesian text."""
+    total_sec = int(round(seconds))
+    mins, secs = divmod(total_sec, 60)
+    hours, mins = divmod(mins, 60)
+    if hours > 0:
+        return f"{hours} jam {mins} menit {secs} detik"
+    if mins > 0:
+        return f"{mins} menit {secs} detik"
+    return f"{seconds:.1f} detik"
+
+
+class RDMFormFiller:
+    """Main automation class"""
+    
+    def __init__(self, form_def: FormDefinition, data: List[Dict[str, Any]]):
+        self.form_def = form_def
+        self.data = data
+        self.browser = None
+        self.context = None
+        self.page = None
+        self.playwright = None
+        self.success_count = 0
+        self.failed_count = 0
+        self.errors = []
+        self.on_user_info = None
+        self.on_confirm_kirim = None
+        self.logged_in_name = ""
+        self.teacher_subjects = []
+        self.walas_class: Optional[str] = None
+        self.start_time: Optional[float] = None
+        self.elapsed_seconds: Optional[float] = None
+    
+    async def __aenter__(self):
+        await self.start()
+        return self
+    
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        # Only close if not explicitly kept open
+        if not getattr(self, 'keep_open', False):
+            await self.close()
+    
+    async def start(self):
+        self.playwright = await async_playwright().start()
+        launch_kwargs = {
+            "headless": HEADLESS,
+            "slow_mo": SLOW_MO,
+        }
+        channel = BROWSER_CHANNEL
+
+        # Determine browser type and channel
+        # chromium-based: "chrome", "msedge", "chromium"
+        # firefox: "firefox"
+        # auto: try chromium-based first, then firefox
+        is_chromium = channel in ("auto", "chrome", "msedge", "chromium")
+        is_firefox = channel == "firefox"
+
+        # === PERSISTENT PROFILE: Simpan session login ===
+        if PERSISTENT_PROFILE:
+            profile_path = Path(PROFILE_DIR)
+            profile_path.mkdir(parents=True, exist_ok=True)
+            print(f"[INFO] Mode persistent profile AKTIF")
+            print(f"[INFO] Profile directory: {profile_path}")
+
+            if channel == "auto":
+                # Try chromium-based browsers first (Chrome, Edge)
+                for candidate in ("msedge", "chrome", None):
+                    try:
+                        if candidate:
+                            self.context = await self.playwright.chromium.launch_persistent_context(
+                                user_data_dir=str(profile_path),
+                                channel=candidate,
+                                no_viewport=True,
+                                **launch_kwargs
+                            )
+                            print(f"[INFO] Menggunakan browser: {candidate} (persistent)")
+                        else:
+                            self.context = await self.playwright.chromium.launch_persistent_context(
+                                user_data_dir=str(profile_path),
+                                no_viewport=True,
+                                **launch_kwargs
+                            )
+                            print("[INFO] Menggunakan browser: chromium (persistent)")
+                        break
+                    except Exception:
+                        if candidate is None:
+                            # Fallback to Firefox
+                            try:
+                                self.context = await self.playwright.firefox.launch_persistent_context(
+                                    user_data_dir=str(profile_path),
+                                    no_viewport=True,
+                                    **launch_kwargs
+                                )
+                                print("[INFO] Menggunakan browser: firefox (persistent)")
+                                break
+                            except Exception:
+                                raise
+            elif is_chromium:
+                # Chrome, Edge, or Chromium
+                chromium_channel = None if channel in ("auto", "chromium") else channel
+                self.context = await self.playwright.chromium.launch_persistent_context(
+                    user_data_dir=str(profile_path),
+                    channel=chromium_channel,
+                    no_viewport=True,
+                    **launch_kwargs
+                )
+                print(f"[INFO] Menggunakan browser: {chromium_channel or 'chromium'} (persistent)")
+            else:
+                # Firefox
+                self.context = await self.playwright.firefox.launch_persistent_context(
+                    user_data_dir=str(profile_path),
+                    no_viewport=True,
+                    **launch_kwargs
+                )
+                print("[INFO] Menggunakan browser: firefox (persistent)")
+
+            self.browser = None  # Tidak pakai browser langsung
+            self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+            self.page.set_default_timeout(TIMEOUT)
+        else:
+            # Mode normal (non-persistent)
+            if channel == "auto":
+                # Try chromium-based browsers first
+                for candidate in ("msedge", "chrome", None):
+                    try:
+                        if candidate:
+                            self.browser = await self.playwright.chromium.launch(
+                                channel=candidate, **launch_kwargs
+                            )
+                            print(f"[INFO] Menggunakan browser: {candidate}")
+                        else:
+                            self.browser = await self.playwright.chromium.launch(**launch_kwargs)
+                            print("[INFO] Menggunakan browser: chromium (bawaan Playwright)")
+                        break
+                    except Exception:
+                        if candidate is None:
+                            # Fallback to Firefox
+                            try:
+                                self.browser = await self.playwright.firefox.launch(**launch_kwargs)
+                                print("[INFO] Menggunakan browser: firefox (bawaan Playwright)")
+                                break
+                            except Exception:
+                                raise
+            elif is_chromium:
+                # Chrome, Edge, or Chromium
+                chromium_channel = None if channel == "chromium" else channel
+                self.browser = await self.playwright.chromium.launch(
+                    channel=chromium_channel, **launch_kwargs
+                )
+                print(f"[INFO] Menggunakan browser: {chromium_channel or 'chromium'}")
+            else:
+                # Firefox
+                self.browser = await self.playwright.firefox.launch(**launch_kwargs)
+                print("[INFO] Menggunakan browser: firefox")
+
+            self.context = await self.browser.new_context(no_viewport=True)
+            self.page = await self.context.new_page()
+            self.page.set_default_timeout(TIMEOUT)
+    
+    async def close(self):
+        # Close persistent context or browser
+        if hasattr(self, 'context') and self.context:
+            await self.context.close()
+        if self.browser:
+            await self.browser.close()
+        if self.playwright:
+            await self.playwright.stop()
+    
+    async def login(self):
+        # Cek apakah sudah login (untuk persistent profile)
+        try:
+            await self.page.goto(RDM_URL, wait_until="domcontentloaded", timeout=10000)
+            # Cek apakah sudah di dashboard (sudah login)
+            dash_loc = self.page.locator(SEL_DASHBOARD)
+            if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
+                print("[INFO] Session aktif terdeteksi (sudah login), skip login manual")
+                await self._extract_user_info()
+                return
+        except Exception:
+            pass
+
+        print(f"[INFO] Login to {LOGIN_URL}")
+        await self.page.goto(LOGIN_URL, wait_until="networkidle")
+        await self.page.fill(SEL_USER, USERNAME)
+        await self.page.fill(SEL_PASS, PASSWORD)
+        await self.page.click(SEL_LOGIN_BTN)
+        await self.page.wait_for_selector(SEL_DASHBOARD, state="visible")
+        print("[SUCCESS] Login successful!")
+        await self._extract_user_info()
+
+    async def _extract_user_info(self):
+        """Read logged-in teacher name from RDM header navbar."""
+        name = ""
+        try:
+            loc = self.page.locator("span.c-header-nav-link")
+            await loc.first.wait_for(state="visible", timeout=3000)
+            name = (await loc.first.inner_text()).strip()
+        except Exception:
+            pass
+        self.logged_in_name = name or USERNAME
+        print(f"[INFO] Akun login: {self.logged_in_name} ({USERNAME})")
+        # Fetch teacher subjects & walas status after login before notifying GUI
+        await self._fetch_teacher_subjects()
+        try:
+            self.walas_class = await fetch_walas_info(self.page)
+            if self.walas_class:
+                print(f"[INFO] Status Wali Kelas: {self.walas_class}")
+        except Exception:
+            self.walas_class = None
+
+        # Notify GUI about teacher name, subjects & walas status
+        if self.on_user_info:
+            try:
+                self.on_user_info(
+                    self.logged_in_name,
+                    USERNAME,
+                    subjects=self.teacher_subjects,
+                    walas=self.walas_class,
+                )
+            except Exception as e:
+                print(f"[WARNING] Callback user_info error: {e}")
+
+    async def _fetch_teacher_subjects(self):
+        """Fetch subjects (mata pelajaran) taught by the logged-in teacher from RDM."""
+        try:
+            self.teacher_subjects = await fetch_teacher_subjects(self.page, RDM_URL)
+            if self.teacher_subjects:
+                print(f"[INFO] Mata pelajaran guru: {', '.join(self.teacher_subjects)}")
+            else:
+                print("[INFO] Tidak terdeteksi mata pelajaran spesifik (guru mungkin mengajar banyak mapel atau akses terbatas)")
+        except Exception as e:
+            print(f"[WARNING] Gagal mengambil data mata pelajaran guru: {e}")
+            self.teacher_subjects = []
+    
+    def map_data_to_form(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        """Map CSV/Excel column names to form field names (case-insensitive + RDM aliases)"""
+        mapped = {}
+        for field_name in self.form_def.fields:
+            value = resolve_field_value(row, field_name)
+            if value is not None and str(value).strip() != '':
+                mapped[field_name] = value
+        
+        # Auto-fill mapel field if not in data but teacher_subjects available
+        if "mapel" in self.form_def.fields and "mapel" not in mapped:
+            if self.teacher_subjects:
+                # If only one subject, use it; if multiple, use first one as default
+                mapped["mapel"] = self.teacher_subjects[0]
+                print(f"[INFO] Auto-filled mapel: {self.teacher_subjects[0]} (dari {len(self.teacher_subjects)} mapel guru)")
+            elif "mapel_ampu" in self.form_def.fields and "mapel_ampu" not in mapped:
+                if self.teacher_subjects:
+                    # For multi-select, join all subjects
+                    mapped["mapel_ampu"] = ",".join(self.teacher_subjects)
+                    print(f"[INFO] Auto-filled mapel_ampu: {mapped['mapel_ampu']}")
+        
+        return mapped
+    
+    async def fill_field(self, field_name: str, value: Any, field_config: dict):
+        """Fill a single field based on its type"""
+        selector = field_config["selector"]
+        field_type = field_config.get("type", "text")
+        
+        try:
+            if field_type == "select":
+                # Handle select dropdown
+                await self.page.select_option(selector, str(value))
+            elif field_type == "date":
+                # Handle date input (normalize dd-mm-yyyy to yyyy-mm-dd)
+                await self.page.fill(selector, normalize_date_value(value))
+            elif field_type == "number":
+                # Handle number input
+                await self.page.fill(selector, str(value))
+            elif field_type == "textarea":
+                await self.page.fill(selector, str(value))
+            elif field_type == "checkbox":
+                if str(value).lower() in ('true', '1', 'yes', 'ya'):
+                    await self.page.check(selector)
+                else:
+                    await self.page.uncheck(selector)
+            else:
+                # Default: text input
+                await self.page.fill(selector, str(value))
+            
+            print(f"  ✓ {field_config.get('label', field_name)}: {value}")
+            return True
+            
+        except Exception as e:
+            print(f"  ✗ {field_config.get('label', field_name)}: Failed - {e}")
+            return False
+    
+    async def fill_form(self, row: Dict[str, Any]):
+        """Fill the form with data from a row"""
+        print(f"[INFO] Navigating to form: {self.form_def.url}")
+        await self.page.goto(self.form_def.url, wait_until="networkidle")
+        
+        # Wait for form container
+        await self.page.wait_for_selector(self.form_def.container, state="visible")
+        
+        # Map data to form fields
+        mapped_data = self.map_data_to_form(row)
+        
+        print("[INFO] Filling form fields...")
+        for field_name, field_config in self.form_def.fields.items():
+            if field_name in mapped_data:
+                await self.fill_field(field_name, mapped_data[field_name], field_config)
+            elif field_config.get("required", False):
+                print(f"  ⚠ {field_config.get('label', field_name)}: REQUIRED but empty!")
+    
+    async def submit_form(self) -> bool:
+        """Submit form and check result"""
+        print("[INFO] Submitting form...")
+        await self.page.click(self.form_def.buttons["submit"])
+        await self.page.wait_for_load_state("networkidle")
+        
+        try:
+            # Wait for success or error indicator
+            all_indicators = self.form_def.success_indicators + self.form_def.error_indicators
+            await self.page.wait_for_selector(
+                ", ".join(all_indicators),
+                state="visible",
+                timeout=10000
+            )
+            
+            # Check for error first (only if visible)
+            for indicator in self.form_def.error_indicators:
+                loc = self.page.locator(indicator)
+                if await loc.count() > 0 and await loc.first.is_visible():
+                    print("[ERROR] Form submission failed!")
+                    return False
+            
+            # Check for success (only if visible)
+            for indicator in self.form_def.success_indicators:
+                loc = self.page.locator(indicator)
+                if await loc.count() > 0 and await loc.first.is_visible():
+                    print("[SUCCESS] Form submitted successfully!")
+                    return True
+            
+            print("[WARNING] Form submitted but no clear indicator found")
+            return True
+            
+        except Exception as e:
+            print(f"[ERROR] Timeout waiting for result: {e}")
+            return False
+    
+    async def process_row(self, row: Dict[str, Any], index: int) -> bool:
+        """Process a single data row"""
+        # Get display name for logging
+        display_fields = ['nama', 'nama_siswa', 'nip', 'nis', 'mapel']
+        display_name = "Unknown"
+        for f in display_fields:
+            if f in row and row[f]:
+                display_name = row[f]
+                break
+        
+        print(f"\n{'='*60}")
+        print(f"[{index+1}/{len(self.data)}] {self.form_def.description}: {display_name}")
+        print(f"{'='*60}")
+        
+        try:
+            await self.fill_form(row)
+            success = await self.submit_form()
+            
+            if success:
+                self.success_count += 1
+                print(f"[SUCCESS] Record {index+1} processed")
+            else:
+                self.failed_count += 1
+                self.errors.append(f"Row {index+1} ({display_name}): Submit failed")
+                print(f"[FAILED] Record {index+1} failed")
+            
+            return success
+            
+        except Exception as e:
+            self.failed_count += 1
+            self.errors.append(f"Row {index+1} ({display_name}): {e}")
+            print(f"[ERROR] Record {index+1} exception: {e}")
+            return False
+    
+    async def run(self, keep_open: bool = False):
+        """Run the full automation"""
+        self.start_time = time.perf_counter()
+        self.keep_open = keep_open
+        print(f"🚀 RDM Universal Form Filler - {self.form_def.description}")
+        print(f"   Form: {self.form_def.name}")
+        print(f"   Target: {self.form_def.url}")
+        print(f"   Records: {len(self.data)}")
+        print(f"   Headless: {HEADLESS}")
+        print(f"   Keep browser open: {keep_open}")
+        
+        await self.login()
+        
+        for i, row in enumerate(self.data):
+            await self.process_row(row, i)
+            # Delay between submissions
+            await asyncio.sleep(2)
+        
+        self.elapsed_seconds = (
+            time.perf_counter() - self.start_time if self.start_time is not None else None
+        )
+        self.print_summary()
+
+    def print_summary(self):
+        print(f"\n{'='*60}")
+        print("📊 SUMMARY")
+        print(f"{'='*60}")
+        print(f"Form: {self.form_def.description}")
+        if self.logged_in_name:
+            print(f"Akun: {self.logged_in_name} ({USERNAME})")
+        print(f"Total: {len(self.data)}")
+        print(f"Success: {self.success_count}")
+        print(f"Failed: {self.failed_count}")
+        if self.elapsed_seconds is not None:
+            print(f"Total Waktu: {format_duration(self.elapsed_seconds)}")
+        
+        if self.errors:
+            print("\n❌ Errors:")
+            for err in self.errors:
+                print(f"  - {err}")
+        
+        print(f"{'='*60}")
+
+
+class RDMWalasFiller(RDMFormFiller):
+    """Automation for RDM Wali Kelas pages (Absen Siswa & Catatan Wali Kelas)."""
+
+    def _resolve_walas_url(self) -> str:
+        """Build target /apps/guru/walas/... URL using the active logged-in host."""
+        current_url = self.page.url or ""
+        base_root = (
+            current_url.split("/apps/")[0].rstrip("/")
+            if "/apps/" in current_url
+            else RDM_URL.rstrip("/")
+        )
+        form_url = self.form_def.url or ""
+        if "/apps/" in form_url:
+            path = "/apps/" + form_url.split("/apps/", 1)[1].lstrip("/")
+        else:
+            path = "/apps/guru/walas/absen"
+        return f"{base_root}{path}"
+
+    async def run(self, keep_open: bool = False):
+        """Fill Wali Kelas Absen or Catatan table by NISN and submit."""
+        self.start_time = time.perf_counter()
+        self.keep_open = keep_open
+        print(f"🚀 RDM Wali Kelas Filler - {self.form_def.description}")
+        print(f"   Records: {len(self.data)}")
+        print(f"   Headless: {HEADLESS}")
+        print(f"   Keep browser open: {keep_open}")
+
+        await self.login()
+        target_url = self._resolve_walas_url()
+        print(f"[INFO] Membuka halaman Wali Kelas: {target_url}")
+        await self.page.goto(target_url, wait_until="networkidle", timeout=60000)
+        await self.page.wait_for_selector(".c-body table", state="visible", timeout=20000)
+
+        # Wait briefly if DataTables AJAX is still populating rows
+        try:
+            await self.page.wait_for_selector(
+                ".c-body table tbody tr:not(:has(.dataTables_empty))",
+                timeout=4000,
+            )
+        except Exception:
+            pass
+
+        empty_loc = self.page.locator(".c-body table tbody .dataTables_empty")
+        if await empty_loc.count() > 0 and await empty_loc.first.is_visible():
+            msg = "Tabel Wali Kelas masih kosong (belum ada data siswa di halaman RDM ini)."
+            print(f"[WARNING] {msg}")
+            self.errors.append(msg)
+            self.elapsed_seconds = time.perf_counter() - self.start_time
+            self.print_summary()
+            return
+
+        search_loc = self.page.locator('.c-body input[type="search"]')
+        has_search = await search_loc.count() > 0
+        is_catatan = "catatan" in self.form_def.name.lower() or "catatan" in target_url.lower()
+
+        for i, row in enumerate(self.data, start=1):
+            nisn_raw = resolve_field_value(row, "nisn")
+            nama_raw = resolve_field_value(row, "nama") or resolve_field_value(row, "nama_siswa")
+            lookup = _clean_id(nisn_raw) if nisn_raw else (str(nama_raw).strip() if nama_raw else "")
+            if not lookup:
+                continue
+
+            try:
+                if has_search:
+                    await search_loc.first.fill(lookup)
+                    await search_loc.first.dispatch_event("keyup")
+
+                tr_loc = self.page.locator(f'.c-body table tbody tr:has-text("{lookup}")')
+                if await tr_loc.count() == 0:
+                    raise ValueError(f"Siswa '{lookup}' tidak ditemukan di tabel Wali Kelas.")
+
+                if is_catatan:
+                    catatan_val = resolve_field_value(row, "catatan")
+                    if catatan_val is None or str(catatan_val).strip() == "":
+                        continue
+                    field_loc = tr_loc.first.locator("textarea, input.form-control, input[type='text']")
+                    await field_loc.first.fill(str(catatan_val).strip())
+                else:
+                    sakit_val = resolve_field_value(row, "sakit")
+                    ijin_val = resolve_field_value(row, "ijin")
+                    alpa_val = resolve_field_value(row, "alpa")
+                    num_inputs = tr_loc.first.locator("input[type='number'], input.form-control")
+                    for idx, val in enumerate((sakit_val, ijin_val, alpa_val)):
+                        if val is not None and str(val).strip() != "" and await num_inputs.count() > idx:
+                            await num_inputs.nth(idx).fill(_clean_score(val))
+
+                self.success_count += 1
+                print(f"  ✓ [{i}/{len(self.data)}] Terisi untuk {lookup}")
+            except Exception as exc:
+                self.failed_count += 1
+                self.errors.append(f"Row {i} ({lookup}): {exc}")
+                print(f"  ✗ [{i}/{len(self.data)}] Gagal ({lookup}): {exc}")
+
+        if has_search:
+            await search_loc.first.fill("")
+            await search_loc.first.dispatch_event("keyup")
+
+        if self.success_count > 0:
+            submit_sel = self.form_def.buttons.get(
+                "submit", '.c-body button[type="submit"]:has-text("Simpan")'
+            )
+            print("[INFO] Menyimpan data Wali Kelas...")
+            await self.page.click(submit_sel)
+            await self.page.wait_for_load_state("domcontentloaded")
+            await asyncio.sleep(2.0)
+
+        self.elapsed_seconds = time.perf_counter() - self.start_time
+        self.print_summary()
+
+
+def get_filler_class(form_def: FormDefinition):
+    """Select the appropriate filler class based on form definition mode."""
+    mode = getattr(form_def, "mode", "standard")
+    if mode == "guru_multi":
+        return RDMGuruMultiFiller
+    if mode == "walas":
+        return RDMWalasFiller
+    return RDMFormFiller
+
+async def fetch_teacher_subjects(page, fallback_base_url: str = "") -> List[str]:
+    """Extract taught subjects (mata pelajaran) from an authenticated RDM guru page."""
+    subjects: List[str] = []
+    seen = set()
+    generic_labels = {
+        "kelas", "nilai", "guru", "dashboard", "beranda", "home",
+        "menu", "input nilai", "kelas mengajar", "mata pelajaran", "mapel",
+    }
+
+    def _add_subject(raw: str):
+        cleaned = re.sub(r"\s+", " ", (raw or "")).strip()
+        # Strip trailing badge counts like "Matematika 3"
+        cleaned = re.sub(r"\s+\d+$", "", cleaned).strip()
+        if not cleaned or cleaned.lower() in generic_labels or cleaned.isdigit():
+            return
+        if cleaned not in seen:
+            seen.add(cleaned)
+            subjects.append(cleaned)
+
+    try:
+        try:
+            await page.wait_for_selector(
+                '.c-sidebar, a[href*="/apps/guru/"]',
+                state="attached",
+                timeout=3000,
+            )
+        except Exception:
+            pass
+
+        # 1. Check sidebar dropdowns containing class links (/apps/guru/kelas/)
+        dropdown_titles = await page.evaluate(
+            """() => {
+                const titles = [];
+                const dropdowns = document.querySelectorAll('.c-sidebar-nav-dropdown, li.nav-item.nav-dropdown');
+                for (const dd of dropdowns) {
+                    if (!dd.querySelector('a[href*="/apps/guru/kelas/"]')) continue;
+                    const toggle = dd.querySelector(':scope > a.c-sidebar-nav-dropdown-toggle, :scope > a.nav-dropdown-toggle, :scope > a');
+                    if (toggle) {
+                        const txt = (toggle.innerText || toggle.textContent || '').trim();
+                        if (txt) titles.push(txt);
+                    }
+                }
+                return titles;
+            }"""
+        )
+        for title in dropdown_titles or []:
+            _add_subject(title)
+
+        # 2. Check class links themselves for subject info (e.g. "7A - Matematika" or title attr)
+        class_links = await page.eval_on_selector_all(
+            'a[href*="/apps/guru/kelas/"]',
+            'els => els.map(e => ({text: (e.innerText || "").trim(), href: e.getAttribute("href") || "", title: e.getAttribute("title") || e.getAttribute("data-original-title") || ""}))',
+        )
+        if not subjects:
+            for item in class_links:
+                for candidate in (item.get("title", ""), item.get("text", "")):
+                    if " - " in candidate:
+                        _add_subject(candidate.split(" - ", 1)[1])
+                    elif " | " in candidate:
+                        _add_subject(candidate.split(" | ", 1)[1])
+
+        # 3. Check mapel <select> dropdowns on current page
+        if not subjects:
+            options = await page.eval_on_selector_all(
+                "select[name*='mapel'] option, select[id*='mapel'] option",
+                "els => els.map(e => ({value: e.value, text: (e.innerText || '').trim()})).filter(o => o.value && o.value != '0')",
+            )
+            for opt in options:
+                _add_subject(opt.get("text", ""))
+
+        # 4. Safe fallback to /apps/guru/mapel (restores previous URL afterwards)
+        if not subjects:
+            current_url = page.url or ""
+            if "/apps/" in current_url:
+                base_root = current_url.split("/apps/")[0].rstrip("/")
+            else:
+                base_root = (fallback_base_url or RDM_URL).rstrip("/")
+
+            prev_url = current_url
+            try:
+                mapel_url = f"{base_root}/apps/guru/mapel"
+                await page.goto(mapel_url, wait_until="domcontentloaded", timeout=8000)
+                await page.wait_for_selector("table, select[name*='mapel'], .c-body", timeout=4000)
+
+                table_subjects = await page.evaluate(
+                    """() => {
+                        const out = [];
+                        const table = document.querySelector('table');
+                        if (!table) return out;
+                        const headers = Array.from(table.querySelectorAll('thead th')).map(th => (th.innerText || '').toLowerCase());
+                        let colIdx = headers.findIndex(h => h.includes('mapel') || h.includes('mata pelajaran'));
+                        if (colIdx < 0) colIdx = 0;
+                        for (const tr of table.querySelectorAll('tbody tr')) {
+                            const tds = tr.querySelectorAll('td');
+                            const cell = tds[colIdx] || tds[0];
+                            if (cell) {
+                                const txt = (cell.innerText || '').trim();
+                                if (txt) out.push(txt);
+                            }
+                        }
+                        return out;
+                    }"""
+                )
+                for s in table_subjects or []:
+                    _add_subject(s)
+            except Exception:
+                pass
+            finally:
+                if prev_url and page.url != prev_url:
+                    try:
+                        await page.goto(prev_url, wait_until="domcontentloaded", timeout=8000)
+                    except Exception:
+                        pass
+
+        # 5. Last resort: extract non-generic mapel segment from /apps/guru/kelas/{kelas}/{mapel}
+        if not subjects and class_links:
+            ignored_segments = {"sumatif", "sas", "pas", "pts", "nilai", "absensi", "index", "edit", "home"}
+            for item in class_links:
+                href = item.get("href") or ""
+                if "/apps/guru/kelas/" in href:
+                    after_kelas = href.split("/apps/guru/kelas/", 1)[1].strip("/")
+                    segs = [s for s in after_kelas.split("/") if s]
+                    if len(segs) >= 2 and segs[-1].lower() not in ignored_segments:
+                        _add_subject(segs[-1])
+
+    except Exception as exc:
+        print(f"[WARNING] Gagal membaca daftar mapel guru: {exc}")
+
+    return sorted(subjects)
+
+
+async def fetch_walas_info(page) -> Optional[str]:
+    """Detect if the logged-in teacher is a Wali Kelas and return their homeroom class."""
+    try:
+        walas_links = await page.locator('.c-sidebar a[href*="/apps/guru/walas/"]').count()
+        if walas_links == 0:
+            return None
+
+        body_text = await page.evaluate(
+            "() => (document.querySelector('.c-body')?.innerText || '')"
+        )
+        m = re.search(
+            r"Wali\s+Kelas\s+Kelas\s*:\s*(?:Kelas\s+)?([^\r\n]+)",
+            body_text or "",
+            re.IGNORECASE,
+        )
+        if m:
+            cls_name = m.group(1).strip()
+            if cls_name:
+                return cls_name
+        return "Wali Kelas"
+    except Exception:
+        return None
+
+
+async def verify_login(login_url: str, username: str, password: str) -> Dict[str, Any]:
+    """Verify RDM credentials in a headless browser and return logged-in name & subjects."""
+    if not username or not password:
+        raise ValueError("Username dan Password wajib diisi.")
+
+    pw = await async_playwright().start()
+    browser = None
+    try:
+        launch_kwargs = {"headless": True, "slow_mo": 0}
+        if BROWSER_CHANNEL == "auto":
+            for candidate in ("msedge", "chrome", None):
+                try:
+                    browser = (
+                        await pw.chromium.launch(channel=candidate, **launch_kwargs)
+                        if candidate
+                        else await pw.chromium.launch(**launch_kwargs)
+                    )
+                    break
+                except Exception:
+                    if candidate is None:
+                        raise
+        elif BROWSER_CHANNEL in ("msedge", "chrome"):
+            browser = await pw.chromium.launch(channel=BROWSER_CHANNEL, **launch_kwargs)
+        else:
+            browser = await pw.chromium.launch(**launch_kwargs)
+
+        page = await browser.new_page()
+        page.set_default_timeout(15000)
+        await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
+        await page.fill(SEL_USER, username)
+        await page.fill(SEL_PASS, password)
+        await page.click(SEL_LOGIN_BTN)
+
+        # Wait until redirected to dashboard or error alert appears
+        for _ in range(30):
+            err_loc = page.locator(".alert-danger, .swal2-error")
+            if await err_loc.count() > 0 and await err_loc.first.is_visible():
+                raise ValueError("Username atau password salah.")
+            dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
+            if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
+                break
+            await asyncio.sleep(0.35)
+        else:
+            raise TimeoutError("Login timeout — periksa URL RDM atau koneksi server.")
+
+        name = ""
+        try:
+            user_loc = page.locator("span.c-header-nav-link")
+            await user_loc.first.wait_for(state="visible", timeout=3000)
+            name = (await user_loc.first.inner_text()).strip()
+        except Exception:
+            pass
+        subjects = await fetch_teacher_subjects(page, login_url.split("/login")[0])
+        walas = await fetch_walas_info(page)
+        return {"name": name or username, "subjects": subjects, "walas": walas}
+    finally:
+        if browser:
+            await browser.close()
+        await pw.stop()
+
+
+def _clean_id(val: Any) -> str:
+    """Normalize NISN/numeric IDs from Excel (strip trailing .0)."""
+    s = str(val).strip()
+    if s.endswith(".0") and s[:-2].isdigit():
+        return s[:-2]
+    return s
+
+
+def _clean_score(val: Any) -> str:
+    """Normalize numeric score from Excel (e.g. 85.0 -> 85)."""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        try:
+            return str(int(float(s)))
+        except ValueError:
+            pass
+    return s
+
+
+class RDMGuruMultiFiller(RDMFormFiller):
+    """Multi-class automation for RDM Guru: Sumatif (TP/LM) + SAS across multiple classes."""
+
+    @staticmethod
+    def _norm_kelas(name: str) -> str:
+        return re.sub(r"[\s._-]+", "", name).lower()
+
+    @staticmethod
+    def _norm_mapel(name: str) -> str:
+        s = re.sub(r"\s+", " ", (name or "")).strip().lower()
+        return re.sub(r"[^a-z0-9]+", "", s)
+
+    @staticmethod
+    def _strip_mapel_prefix(name: str) -> str:
+        """Strip RDM subject code prefix such as 'SB-Seni dan Budaya' -> 'Seni dan Budaya'."""
+        s = re.sub(r"\s+", " ", (name or "")).strip()
+        if "-" in s:
+            prefix, rest = s.split("-", 1)
+            if 1 <= len(prefix.strip()) <= 6 and rest.strip():
+                return rest.strip()
+        return s
+
+    async def discover_classes(self) -> List[Dict[str, str]]:
+        """Read class links and parent subject (mapel) from RDM guru sidebar after login."""
+        current_url = self.page.url or ""
+        if "/apps/" in current_url:
+            base_root = current_url.split("/apps/")[0].rstrip("/")
+        else:
+            base_root = RDM_URL.rstrip("/")
+
+        raw_links = await self.page.evaluate(
+            """() => {
+                const results = [];
+                const links = document.querySelectorAll('a[href*="/apps/guru/kelas/"]');
+                for (const a of links) {
+                    const text = (a.innerText || '').trim();
+                    const href = a.getAttribute('href') || '';
+                    let mapel = '';
+                    const dd = a.closest('.c-sidebar-nav-dropdown, li.nav-item.nav-dropdown');
+                    if (dd) {
+                        const toggle = dd.querySelector(':scope > a.c-sidebar-nav-dropdown-toggle, :scope > a.nav-dropdown-toggle, :scope > a');
+                        if (toggle) {
+                            mapel = (toggle.innerText || toggle.textContent || '').trim();
+                        }
+                    }
+                    results.push({ text, href, mapel });
+                }
+                return results;
+            }"""
+        )
+        entries: List[Dict[str, str]] = []
+        seen_urls = set()
+        for item in raw_links or []:
+            href = item.get("href") or ""
+            text = (item.get("text") or "").strip()
+            mapel = re.sub(r"\s+", " ", (item.get("mapel") or "")).strip()
+            if not text or "/kelas//" in href:
+                continue
+            if not href.startswith("http"):
+                href = f"{base_root}/{href.lstrip('/')}"
+            base_kelas = href.rstrip("/").rsplit("/", 1)[0]
+            if base_kelas in seen_urls:
+                continue
+            seen_urls.add(base_kelas)
+            entries.append({
+                "kelas": text,
+                "norm_kelas": self._norm_kelas(text),
+                "mapel": mapel,
+                "norm_mapel": self._norm_mapel(mapel),
+                "norm_mapel_clean": self._norm_mapel(self._strip_mapel_prefix(mapel)),
+                "base_url": base_kelas,
+            })
+        return entries
+
+    def _resolve_class_url(
+        self, class_entries: List[Dict[str, str]], kelas_name: str, mapel_name: str = ""
+    ) -> tuple:
+        """Resolve base_url for a (kelas, mapel) pair, returning (base_url, error_msg)."""
+        nk = self._norm_kelas(kelas_name)
+        matches = [e for e in class_entries if e["norm_kelas"] == nk]
+        if not matches:
+            return None, f"Kelas '{kelas_name}' tidak ditemukan di sidebar RDM."
+
+        if not mapel_name:
+            if len(matches) == 1:
+                return matches[0]["base_url"], None
+            avail = ", ".join(m["mapel"] or m["base_url"] for m in matches)
+            return None, (
+                f"Kelas '{kelas_name}' ditemukan di lebih dari 1 mapel ({avail}). "
+                "Isi kolom 'Mapel' agar tidak salah input."
+            )
+
+        nm = self._norm_mapel(mapel_name)
+        nm_clean = self._norm_mapel(self._strip_mapel_prefix(mapel_name))
+
+        exact = [
+            e for e in matches
+            if e["norm_mapel"] == nm or e["norm_mapel_clean"] == nm_clean or e["norm_mapel_clean"] == nm
+        ]
+        if len(exact) == 1:
+            return exact[0]["base_url"], None
+
+        fuzzy = [
+            e for e in matches
+            if nm_clean and (nm_clean in e["norm_mapel"] or e["norm_mapel_clean"] in nm_clean)
+        ]
+        if len(fuzzy) == 1:
+            return fuzzy[0]["base_url"], None
+
+        avail = ", ".join(m["mapel"] or "-" for m in matches)
+        return None, f"Mapel '{mapel_name}' untuk kelas '{kelas_name}' tidak ditemukan di sidebar RDM (tersedia: {avail})."
+
+    def _group_rows(self) -> Dict[tuple, Dict[str, Any]]:
+        """Group Excel/CSV rows by (Kelas, Mapel) -> Sumatif (per TP/LM) and SAS."""
+        grouped: Dict[tuple, Dict[str, Any]] = {}
+        for row in self.data:
+            kelas = resolve_field_value(row, "kelas")
+            nisn = resolve_field_value(row, "nisn")
+            if not kelas or not nisn:
+                continue
+            kelas_str = str(kelas).strip()
+            mapel_val = resolve_field_value(row, "mapel")
+            mapel_str = str(mapel_val).strip() if mapel_val else ""
+            nisn_str = _clean_id(nisn)
+            entry = grouped.setdefault((kelas_str, mapel_str), {"sumatif": {}, "sas": []})
+
+            tp_ke = str(_clean_score(resolve_field_value(row, "tp_lm_ke") or "1"))
+            kktp = str(_clean_score(resolve_field_value(row, "kktp") or "70"))
+            materi = str(resolve_field_value(row, "materi") or "Capaian Pembelajaran").strip()
+
+            # Check long format: Jenis + Nilai
+            jenis = resolve_field_value(row, "jenis")
+            nilai_single = resolve_field_value(row, "nilai") or resolve_field_value(row, "nilai_angka")
+            if jenis and nilai_single is not None and str(nilai_single).strip() != "":
+                j_low = str(jenis).strip().lower()
+                score = _clean_score(nilai_single)
+                if "sas" in j_low:
+                    entry["sas"].append((nisn_str, score))
+                else:
+                    grp = entry["sumatif"].setdefault(
+                        tp_ke, {"kktp": kktp, "materi": materi, "scores": []}
+                    )
+                    grp["scores"].append((nisn_str, score))
+                continue
+
+            # Wide format: Sumatif column(s) and/or SAS column
+            for col_key, col_val in row.items():
+                if col_key is None or col_val is None or str(col_val).strip() == "":
+                    continue
+                ck = str(col_key).strip().lower()
+                if ck.startswith("sumatif"):
+                    suffix = re.sub(r"[^0-9]", "", ck)
+                    tp_num = suffix if suffix else tp_ke
+                    grp = entry["sumatif"].setdefault(
+                        tp_num, {"kktp": kktp, "materi": materi, "scores": []}
+                    )
+                    grp["scores"].append((nisn_str, _clean_score(col_val)))
+                elif ck in ("sas", "nilai_sas", "asas"):
+                    entry["sas"].append((nisn_str, _clean_score(col_val)))
+
+        return grouped
+
+    def _build_fallback_names(self) -> Dict[str, str]:
+        """Build mapping NISN -> Nama Siswa from all data rows for fallback search."""
+        fallback = {}
+        for row in self.data:
+            nisn = resolve_field_value(row, "nisn")
+            nama = resolve_field_value(row, "nama") or resolve_field_value(row, "nama_siswa")
+            if nisn and nama:
+                nisn_clean = _clean_id(nisn)
+                nama_clean = str(nama).strip()
+                if nisn_clean and nama_clean:
+                    fallback[nisn_clean] = nama_clean
+        print(f"[INFO] Fallback nama tersedia untuk {len(fallback)} NISN")
+        return fallback
+
+    async def _fill_table_scores(
+        self, scope_selector: str, input_selector: str, scores: List[tuple], label: str,
+        kelas_name: str = "", mapel_name: str = ""
+    ) -> int:
+        """
+        Filter table by NISN via DataTables Search, fill scores.
+        Fallback: search by Nama if NISN not found.
+        Track missing NISN for report.
+        """
+        search_loc = self.page.locator(f'{scope_selector} input[type="search"]')
+        has_search = await search_loc.count() > 0
+
+        filled = 0
+        for nisn, score in scores:
+            # === TRY 1: Search by NISN (primary) ===
+            found = False
+            if has_search:
+                await search_loc.first.fill(nisn)
+                await search_loc.first.dispatch_event("keyup")
+                await asyncio.sleep(0.3)  # wait for DataTables filter
+
+            loc = self.page.locator(f'{scope_selector} tr:has-text("{nisn}") {input_selector}')
+            if await loc.count() > 0:
+                await loc.first.fill(score)
+                filled += 1
+                found = True
+
+            # === TRY 2: Fallback search by Nama (if NISN not found) ===
+            if not found and hasattr(self, 'fallback_names') and nisn in self.fallback_names:
+                nama = self.fallback_names[nisn]
+                print(f"  ↳ NISN {nisn} tidak ketemu, coba cari via Nama: {nama}")
+
+                if has_search:
+                    await search_loc.first.fill(nama)
+                    await search_loc.first.dispatch_event("keyup")
+                    await asyncio.sleep(0.3)
+
+                loc_nama = self.page.locator(f'{scope_selector} tr:has-text("{nama}") {input_selector}')
+                if await loc_nama.count() > 0:
+                    await loc_nama.first.fill(score)
+                    filled += 1
+                    found = True
+                    print(f"  ✓ Berhasil isi via Nama: {nama} (NISN: {nisn})")
+                else:
+                    print(f"  ⚠ Nama '{nama}' juga tidak ditemukan di tabel {label}")
+
+            # === TRACK MISSING ===
+            if not found:
+                self.missing_nisn.append({
+                    "nisn": nisn,
+                    "nama": self.fallback_names.get(nisn, ""),
+                    "kelas": kelas_name,
+                    "mapel": mapel_name,
+                    "label": label,
+                    "score": score,
+                })
+                print(f"  ❌ NISN {nisn} TIDAK DITEMUKAN di {label} (Kelas: {kelas_name}, Mapel: {mapel_name})")
+
+        # Clear search
+        if has_search:
+            await search_loc.first.fill("")
+            await search_loc.first.dispatch_event("keyup")
+
+        return filled
+
+    async def _fill_sumatif_tp(self, base_url: str, tp_ke: str, meta: Dict[str, Any],
+                                kelas_name: str = "", mapel_name: str = ""):
+        """Open Sumatif page, click Tambah, fill TP/LM modal, and save."""
+        sumatif_url = f"{base_url}/sumatif"
+        print(f"[INFO] Membuka Sumatif (TP/LM {tp_ke}): {sumatif_url}")
+        await self.page.goto(sumatif_url, wait_until="domcontentloaded", timeout=60000)
+        await self.page.wait_for_selector('button:has-text("Tambah")', state="visible", timeout=20000)
+
+        await self.page.click('button:has-text("Tambah")')
+        await self.page.wait_for_selector(".modal.show", state="visible", timeout=10000)
+
+        await self.page.fill('.modal.show input[placeholder="Contoh:1"]', tp_ke)
+        await self.page.fill('.modal.show input[placeholder="Contoh:65"]', meta.get("kktp") or "70")
+        materi_text = (meta.get("materi") or "").strip() or "Capaian Pembelajaran"
+        await self.page.fill(".modal.show textarea", materi_text)
+
+        filled = await self._fill_table_scores(
+            ".modal.show", 'input.form-control[placeholder="00"]', meta["scores"], "Sumatif",
+            kelas_name, mapel_name
+        )
+
+        print(f"[INFO] Terisi {filled}/{len(meta['scores'])} nilai Sumatif TP/LM {tp_ke}. Menyimpan...")
+        await self.page.click('.modal.show button[type="submit"]')
+        await self.page.wait_for_load_state("domcontentloaded")
+        await asyncio.sleep(1.5)
+
+    async def _fill_sas(self, base_url: str, scores: List[tuple],
+                         kelas_name: str = "", mapel_name: str = ""):
+        """Open SAS page, fill student scores by NISN, and save."""
+        sas_url = f"{base_url}/sas"
+        print(f"[INFO] Membuka SAS: {sas_url}")
+        await self.page.goto(sas_url, wait_until="domcontentloaded", timeout=60000)
+        await self.page.wait_for_selector(".c-body table tbody tr input.form-control", state="visible", timeout=20000)
+
+        filled = await self._fill_table_scores(
+            ".c-body", "input.form-control", scores, "SAS",
+            kelas_name, mapel_name
+        )
+
+        print(f"[INFO] Terisi {filled}/{len(scores)} nilai SAS. Menyimpan...")
+        await self.page.click('.c-body button[type="submit"]:has-text("Simpan")')
+        await self.page.wait_for_load_state("domcontentloaded")
+        await asyncio.sleep(2.5)
+
+    async def _kirim_nilai(self, base_url: str, mapel_name: str = "") -> bool:
+        """
+        Klik tombol 'Kirim' di halaman Penilaian.
+        URL: {base_url}/penilaian (contoh: http://localhost:8000/apps/guru/kelas/[ID_kelas_encrypted]/penilaian)
+        """
+        # URL halaman penilaian (tempat tombol Kirim berada)
+        penilaian_url = f"{base_url.rstrip('/')}/penilaian"
+
+        print(f"[INFO] Membuka halaman Penilaian untuk Kirim Nilai: {penilaian_url}")
+        await self.page.goto(penilaian_url, wait_until="networkidle", timeout=60000)
+        try:
+            await self.page.wait_for_selector(
+                '.c-body button.btn-success:has-text("Kirim"), .c-body button.btn-danger:has-text("Batal Kirim")',
+                state="visible",
+                timeout=15000,
+            )
+        except Exception:
+            pass
+
+        # Cek apakah nilai sudah berstatus Terkirim (tombol Batal Kirim aktif)
+        batal_loc = self.page.locator('button.btn-danger:has-text("Batal Kirim")')
+        if await batal_loc.count() > 0 and await batal_loc.first.is_visible():
+            print(f"[INFO] Nilai di {penilaian_url} sudah berstatus Terkirim (Batal Kirim aktif).")
+            return True
+
+        # Cari tombol Kirim (hindari mencocokkan tombol 'Batal Kirim')
+        kirim_selectors = [
+            'button.btn-success:has-text("Kirim")',
+            'button.btn-primary:has-text("Kirim")',
+            'button:has-text("Kirim Nilai")',
+            'button:has-text("Kirim")',
+            'a.btn-success:has-text("Kirim")',
+            'a:has-text("Kirim")',
+            '[onclick*="kirimNilai"]',
+            '[ng-click*="kirimNilai"]',
+        ]
+
+        kirim_btn = None
+        for sel in kirim_selectors:
+            loc = self.page.locator(sel)
+            cnt = await loc.count()
+            for idx in range(cnt):
+                cand = loc.nth(idx)
+                if not await cand.is_visible():
+                    continue
+                txt = (await cand.inner_text()).strip().lower()
+                if "batal" in txt:
+                    continue
+                kirim_btn = cand
+                print(f"[INFO] Ditemukan tombol Kirim: {sel}")
+                break
+            if kirim_btn:
+                break
+
+        if not kirim_btn:
+            print(f"[WARNING] Tombol 'Kirim' tidak ditemukan di {penilaian_url}. Mencoba via API langsung...")
+            # Fallback ke API lama (pengetahuan/keterampilan) untuk kompatibilitas
+            mapel_lower = (mapel_name or "").lower()
+            is_keterampilan = any(k in mapel_lower for k in [
+                "keterampilan", "praktek", "unjuk kerja", "portofolio", "proyek", "kesenian", "olahraga", "pkwu"
+            ])
+            nilai_page = "keterampilan" if is_keterampilan else "pengetahuan"
+            return await self._kirim_nilai_via_api(base_url, nilai_page)
+
+        try:
+            await kirim_btn.click()
+            await asyncio.sleep(1)
+
+            # Handle SweetAlert confirmation (RDM pakai Swal.fire)
+            try:
+                # Tunggu SweetAlert muncul
+                await self.page.wait_for_selector('.swal2-popup', state="visible", timeout=5000)
+
+                # Klik tombol "Ya" / "Kirim" di SweetAlert
+                confirm_btn = self.page.locator('.swal2-popup button.swal2-confirm, .swal2-popup button:has-text("Ya"), .swal2-popup button:has-text("Kirim")')
+                if await confirm_btn.count() > 0:
+                    await confirm_btn.first.click()
+                    print("[INFO] Konfirmasi Kirim Nilai diklik")
+                else:
+                    # Fallback: tekan Enter
+                    await self.page.keyboard.press("Enter")
+
+            except Exception:
+                # Tidak ada SweetAlert, mungkin langsung proses
+                pass
+
+            # Tunggu proses selesai (tombol berubah jadi Batal Kirim atau SweetAlert/alert muncul)
+            try:
+                await self.page.wait_for_selector(
+                    '.c-body button.btn-danger:has-text("Batal Kirim"), .swal2-success, .swal2-error, .alert-success, .alert-danger',
+                    state="visible",
+                    timeout=15000,
+                )
+                batal_after = self.page.locator('.c-body button.btn-danger:has-text("Batal Kirim")')
+                success_loc = self.page.locator('.swal2-success, .alert-success')
+                if (await batal_after.count() > 0 and await batal_after.first.is_visible()) or (
+                    await success_loc.count() > 0 and await success_loc.first.is_visible()
+                ):
+                    print("[SUCCESS] Nilai berhasil dikirim!")
+                    return True
+                else:
+                    error_loc = self.page.locator('.swal2-error, .alert-danger')
+                    if await error_loc.count() > 0:
+                        err_text = await error_loc.first.inner_text()
+                        print(f"[ERROR] Gagal kirim nilai: {err_text}")
+                    return False
+            except Exception:
+                print("[WARNING] Timeout menunggu hasil kirim nilai")
+                return False
+
+        except Exception as e:
+            print(f"[ERROR] Gagal klik tombol Kirim: {e}")
+            return False
+
+    async def _kirim_nilai_via_api(self, base_url: str, nilai_page: str) -> bool:
+        """Fallback: kirim nilai via API langsung (POST ke endpoint kirimnilai)."""
+        try:
+            # Ambil data siswa dari tabel untuk dikirim
+            # Kita perlu scrape NISN dan nilai rapor dari tabel
+            print("[INFO] Mencoba kirim nilai via API...")
+
+            # Navigate ke halaman nilai untuk scrape data
+            await self.page.goto(f"{base_url}/{nilai_page}", wait_until="domcontentloaded", timeout=60000)
+            await asyncio.sleep(1)
+
+            # Scrape data siswa dari DataTable
+            siswa_data = await self.page.evaluate("""() => {
+                const rows = document.querySelectorAll('.c-body table tbody tr');
+                const data = [];
+                rows.forEach(row => {
+                    const nisn = row.querySelector('td:nth-child(2)')?.innerText?.trim() ||
+                               row.querySelector('[data-nisn]')?.getAttribute('data-nisn') || '';
+                    const rapor = row.querySelector('input[name*="rapor"]')?.value ||
+                                  row.querySelector('td:nth-last-child(2)')?.innerText?.trim() || '';
+                    const predikat = row.querySelector('select[name*="predikat"]')?.value ||
+                                     row.querySelector('td:nth-last-child(1)')?.innerText?.trim() || '';
+                    if (nisn && rapor) {
+                        data.push({ siswa_id: nisn, rapor: rapor, predikat: predikat, desc: '' });
+                    }
+                });
+                return data;
+            }""")
+
+            if not siswa_data:
+                print("[WARNING] Tidak ada data siswa untuk dikirim")
+                return False
+
+            # Kirim via API
+            endpoint = f"guru/{nilai_page}/kirimnilai"
+            result = await self.page.evaluate(f"""async () => {{
+                const response = await fetch('{base_url.split('/apps/')[0]}/{endpoint}', {{
+                    method: 'POST',
+                    headers: {{
+                        'Content-Type': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest'
+                    }},
+                    body: JSON.stringify({{
+                        selectKelas: '{base_url.split('/').pop()}',
+                        kirimnilai: {json.dumps(siswa_data)}
+                    }})
+                }});
+                return await response.json();
+            }}""")
+
+            if result.get("success"):
+                print("[SUCCESS] Nilai berhasil dikirim via API!")
+                return True
+            else:
+                print(f"[ERROR] Gagal kirim nilai via API: {result.get('message', 'Unknown error')}")
+                return False
+
+        except Exception as e:
+            print(f"[ERROR] Gagal kirim nilai via API: {e}")
+            return False
+
+    async def run(
+        self,
+        keep_open: bool = False,
+        delay: float = 2.0,
+        delay_class: float = 3.0,
+        pause_each_class: bool = False,
+        pause_on_error: bool = False,
+    ):
+        """Run multi-class Sumatif & SAS automation with jeda/pause support."""
+        self.start_time = time.perf_counter()
+        self.keep_open = keep_open
+        # Jeda settings
+        self.delay = delay
+        self.delay_class = delay_class
+        self.pause_each_class = pause_each_class
+        self.pause_on_error = pause_on_error
+
+        # Track missing NISN: list of dict {nisn, nama, kelas, mapel, label_type}
+        self.missing_nisn = []
+        # Build fallback map: nisn -> nama siswa (dari data Excel)
+        self.fallback_names = self._build_fallback_names()
+        print(f"🚀 RDM Multi-Kelas Nilai Filler - {self.form_def.description}")
+        print(f"   Records: {len(self.data)}")
+        print(f"   Headless: {HEADLESS}")
+        print(f"   Keep browser open: {keep_open}")
+        print(f"   ⏱️  Delay operasi: {delay}s | Delay kelas: {delay_class}s"
+              f"{' | Pause tiap kelas: ON' if pause_each_class else ''}"
+              f"{' | Pause error: ON' if pause_on_error else ''}")
+
+        await self.login()
+        classes = await self.discover_classes()
+        print(f"[INFO] Ditemukan {len(classes)} kelas di sidebar RDM.")
+
+        grouped = self._group_rows()
+        if not grouped:
+            print("[WARNING] Tidak ada baris valid (butuh kolom 'Kelas' dan 'NISN').")
+            return
+
+        processed_classes: List[Dict[str, str]] = []
+        for idx, ((kelas_name, mapel_name), payload) in enumerate(grouped.items()):
+            label = f"{kelas_name} | Mapel: {mapel_name}" if mapel_name else kelas_name
+            print(f"\n{'='*60}")
+            print(f"📚 Memproses Kelas: {label} ({idx+1}/{len(grouped)})")
+            print(f"{'='*60}")
+            base_url, err_msg = self._resolve_class_url(classes, kelas_name, mapel_name)
+            if not base_url:
+                print(f"[ERROR] {err_msg}")
+                self.failed_count += 1
+                self.errors.append(err_msg)
+                if self.pause_on_error:
+                    await self._pause("Error resolve URL, tekan Enter untuk lanjut...")
+                continue
+
+            try:
+                class_ok = False
+                for tp_ke, meta in payload["sumatif"].items():
+                    await self._fill_sumatif_tp(base_url, tp_ke, meta, kelas_name, mapel_name)
+                    self.success_count += 1
+                    class_ok = True
+                    await self._jeda_operasi()
+
+                if payload["sas"]:
+                    await self._fill_sas(base_url, payload["sas"], kelas_name, mapel_name)
+                    self.success_count += 1
+                    class_ok = True
+                    await self._jeda_operasi()
+
+                if class_ok:
+                    processed_classes.append({
+                        "kelas": kelas_name,
+                        "mapel": mapel_name,
+                        "label": label,
+                        "base_url": base_url,
+                    })
+            except Exception as exc:
+                self.failed_count += 1
+                self.errors.append(f"Kelas {label}: {exc}")
+                print(f"[ERROR] Gagal memproses kelas {label}: {exc}")
+                if self.pause_on_error:
+                    await self._pause(f"Error: {exc}, tekan Enter untuk lanjut...")
+
+            # === JEDA ANTAR KELAS ===
+            if idx < len(grouped) - 1:  # Not the last class
+                await self._jeda_kelas(label)
+
+        # === KONFIRMASI KIRIM NILAI SETELAH SEMUA KELAS MASUK ===
+        if processed_classes:
+            should_kirim = False
+            if self.on_confirm_kirim:
+                try:
+                    res = self.on_confirm_kirim(processed_classes)
+                    if asyncio.iscoroutine(res):
+                        res = await res
+                    should_kirim = bool(res)
+                except Exception as exc:
+                    print(f"[WARNING] Konfirmasi kirim error: {exc}")
+            elif sys.stdin and sys.stdin.isatty():
+                ans = input("\nSemua nilai sudah masuk. Kirim nilai sekarang ke RDM? (y/N): ").strip().lower()
+                should_kirim = ans in ("y", "ya", "yes")
+
+            if should_kirim:
+                print(f"\n{'='*60}")
+                print("📤 Mengirim Nilai ke RDM...")
+                print(f"{'='*60}")
+                for item in processed_classes:
+                    print(f"[INFO] Mengirim nilai untuk {item['label']}...")
+                    try:
+                        kirim_ok = await self._kirim_nilai(item["base_url"], item["mapel"])
+                        if kirim_ok:
+                            print(f"[SUCCESS] Nilai {item['label']} berhasil dikirim!")
+                        else:
+                            print(f"[WARNING] Gagal kirim nilai {item['label']} (mungkin butuh dicek manual)")
+                            if self.pause_on_error:
+                                await self._pause("Gagal kirim nilai, tekan Enter untuk lanjut...")
+                    except Exception as exc:
+                        self.failed_count += 1
+                        self.errors.append(f"Kirim {item['label']}: {exc}")
+                        print(f"[ERROR] Gagal kirim nilai {item['label']}: {exc}")
+            else:
+                print("[INFO] Pengiriman nilai dilewati oleh user (nilai tersimpan sebagai draf).")
+
+            # === PAUSE MANUAL TIAP KELAS ===
+            if self.pause_each_class:
+                await self._pause(f"Selesai {label}. Tekan Enter untuk lanjut ke kelas berikutnya...")
+
+        self.elapsed_seconds = (
+            time.perf_counter() - self.start_time if self.start_time is not None else None
+        )
+        self.print_summary()
+
+    async def _jeda_operasi(self):
+        """Jeda antar operasi (sumatif, sas, kirim)."""
+        if self.delay > 0:
+            print(f"  ⏳ Jeda {self.delay}s...")
+            await asyncio.sleep(self.delay)
+
+    async def _jeda_kelas(self, current_label: str):
+        """Jeda antar kelas."""
+        if self.delay_class > 0:
+            print(f"  ⏳ Jeda antar kelas {self.delay_class}s (selesai: {current_label})...")
+            await asyncio.sleep(self.delay_class)
+
+    async def _pause(self, message: str = "Tekan Enter untuk lanjut..."):
+        """Pause manual - tunggu input user."""
+        print(f"\n  ⏸️  {message}")
+        # Use asyncio to not block event loop
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, input, "  > ")
+        print(f"  ▶️  Lanjut...")
+
+    def print_summary(self):
+        """Override: Print summary + Missing NISN Report + Save CSV."""
+        # Call parent summary first
+        super().print_summary()
+
+        # === MISSING NISN REPORT ===
+        if hasattr(self, 'missing_nisn') and self.missing_nisn:
+            print(f"\n{'='*60}")
+            print(f"⚠️  NISN TIDAK DITEMUKAN: {len(self.missing_nisn)}")
+            print(f"{'='*60}")
+
+            # Group by kelas+mapel for readability
+            from collections import defaultdict
+            grouped_missing = defaultdict(list)
+            for m in self.missing_nisn:
+                key = f"{m['kelas']} | {m['mapel']} ({m['label']})"
+                grouped_missing[key].append(m)
+
+            for group_key, items in grouped_missing.items():
+                print(f"\n📚 {group_key} ({len(items)} siswa):")
+                for m in items:
+                    nama = f" ({m['nama']})" if m['nama'] else ""
+                    print(f"  - NISN: {m['nisn']}{nama}  [Score: {m['score']}]")
+
+            # Save to CSV
+            self._save_missing_nisn_csv()
+
+            print(f"{'='*60}")
+        elif hasattr(self, 'missing_nisn'):
+            print(f"\n✅ Semua NISN ditemukan di sistem!")
+
+    def _save_missing_nisn_csv(self):
+        """Save missing NISN report to CSV file."""
+        import csv
+        from datetime import datetime
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"missing_nisn_{timestamp}.csv"
+
+        try:
+            with open(filename, 'w', newline='', encoding='utf-8') as f:
+                writer = csv.writer(f)
+                writer.writerow(["NISN", "Nama Siswa", "Kelas", "Mapel", "Tipe Nilai", "Nilai", "Timestamp"])
+                for m in self.missing_nisn:
+                    writer.writerow([
+                        m['nisn'],
+                        m['nama'],
+                        m['kelas'],
+                        m['mapel'],
+                        m['label'],
+                        m['score'],
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    ])
+            print(f"📄 Laporan missing NISN disimpan: {filename}")
+        except Exception as e:
+            print(f"[WARNING] Gagal simpan CSV missing NISN: {e}")
+
+
+class RDMWalasFiller(RDMFormFiller):
+    """Automation for RDM Wali Kelas pages (Absen Siswa & Catatan Wali Kelas)."""
+
+    def _resolve_walas_url(self) -> str:
+        """Build target /apps/guru/walas/... URL using the active logged-in host."""
+        current_url = self.page.url or ""
+        base_root = (
+            current_url.split("/apps/")[0].rstrip("/")
+            if "/apps/" in current_url
+            else RDM_URL.rstrip("/")
+        )
+        form_url = self.form_def.url or ""
+        if "/apps/" in form_url:
+            path = "/apps/" + form_url.split("/apps/", 1)[1].lstrip("/")
+        else:
+            path = "/apps/guru/walas/absen"
+        return f"{base_root}{path}"
+
+    async def run(self, keep_open: bool = False):
+        """Fill Wali Kelas Absen or Catatan table by NISN and submit."""
+        self.start_time = time.perf_counter()
+        self.keep_open = keep_open
+        print(f"🚀 RDM Wali Kelas Filler - {self.form_def.description}")
+        print(f"   Records: {len(self.data)}")
+        print(f"   Headless: {HEADLESS}")
+        print(f"   Keep browser open: {keep_open}")
+
+        await self.login()
+        target_url = self._resolve_walas_url()
+        print(f"[INFO] Membuka halaman Wali Kelas: {target_url}")
+        await self.page.goto(target_url, wait_until="networkidle", timeout=60000)
+        await self.page.wait_for_selector(".c-body table", state="visible", timeout=20000)
+
+        # Wait briefly if DataTables AJAX is still populating rows
+        try:
+            await self.page.wait_for_selector(
+                ".c-body table tbody tr:not(:has(.dataTables_empty))",
+                timeout=4000,
+            )
+        except Exception:
+            pass
+
+        empty_loc = self.page.locator(".c-body table tbody .dataTables_empty")
+        if await empty_loc.count() > 0 and await empty_loc.first.is_visible():
+            msg = "Tabel Wali Kelas masih kosong (belum ada data siswa di halaman RDM ini)."
+            print(f"[WARNING] {msg}")
+            self.errors.append(msg)
+            self.elapsed_seconds = time.perf_counter() - self.start_time
+            self.print_summary()
+            return
+
+        search_loc = self.page.locator('.c-body input[type="search"]')
+        has_search = await search_loc.count() > 0
+        is_catatan = "catatan" in self.form_def.name.lower() or "catatan" in target_url.lower()
+
+        for i, row in enumerate(self.data, start=1):
+            nisn_raw = resolve_field_value(row, "nisn")
+            nama_raw = resolve_field_value(row, "nama") or resolve_field_value(row, "nama_siswa")
+            lookup = _clean_id(nisn_raw) if nisn_raw else (str(nama_raw).strip() if nama_raw else "")
+            if not lookup:
+                continue
+
+            try:
+                if has_search:
+                    await search_loc.first.fill(lookup)
+                    await search_loc.first.dispatch_event("keyup")
+
+                tr_loc = self.page.locator(f'.c-body table tbody tr:has-text("{lookup}")')
+                if await tr_loc.count() == 0:
+                    raise ValueError(f"Siswa '{lookup}' tidak ditemukan di tabel Wali Kelas.")
+
+                if is_catatan:
+                    catatan_val = resolve_field_value(row, "catatan")
+                    if catatan_val is None or str(catatan_val).strip() == "":
+                        continue
+                    field_loc = tr_loc.first.locator("textarea, input.form-control, input[type='text']")
+                    await field_loc.first.fill(str(catatan_val).strip())
+                else:
+                    sakit_val = resolve_field_value(row, "sakit")
+                    ijin_val = resolve_field_value(row, "ijin")
+                    alpa_val = resolve_field_value(row, "alpa")
+                    num_inputs = tr_loc.first.locator("input[type='number'], input.form-control")
+                    for idx, val in enumerate((sakit_val, ijin_val, alpa_val)):
+                        if val is not None and str(val).strip() != "" and await num_inputs.count() > idx:
+                            await num_inputs.nth(idx).fill(_clean_score(val))
+
+                self.success_count += 1
+                print(f"  ✓ [{i}/{len(self.data)}] Terisi untuk {lookup}")
+            except Exception as exc:
+                self.failed_count += 1
+                self.errors.append(f"Row {i} ({lookup}): {exc}")
+                print(f"  ✗ [{i}/{len(self.data)}] Gagal ({lookup}): {exc}")
+
+        if has_search:
+            await search_loc.first.fill("")
+            await search_loc.first.dispatch_event("keyup")
+
+        if self.success_count > 0:
+            submit_sel = self.form_def.buttons.get(
+                "submit", '.c-body button[type="submit"]:has-text("Simpan")'
+            )
+            print("[INFO] Menyimpan data Wali Kelas...")
+            await self.page.click(submit_sel)
+            await self.page.wait_for_load_state("domcontentloaded")
+            await asyncio.sleep(2.0)
+
+        self.elapsed_seconds = time.perf_counter() - self.start_time
+        self.print_summary()
+
+
+def get_filler_class(form_def: FormDefinition):
+    """Select the appropriate filler class based on form definition mode."""
+    mode = getattr(form_def, "mode", "standard")
+    if mode == "guru_multi":
+        return RDMGuruMultiFiller
+    if mode == "walas":
+        return RDMWalasFiller
+    return RDMFormFiller
+
+
+def list_forms():
+    """List available form definitions"""
+    forms_dir = Path("forms")
+    if not forms_dir.exists():
+        print("No forms directory found")
+        return
+    
+    print("\n📋 Available Forms:")
+    print("-" * 60)
+    for f in sorted(forms_dir.glob("*.json")):
+        with open(f, 'r', encoding='utf-8') as fp:
+            data = json.load(fp)
+        print(f"  {data['name']:15} - {data['description']}")
+        print(f"  {'':15}   URL: {data['url']}")
+        print(f"  {'':15}   Fields: {len(data['fields'])}")
+        print()
+
+
+def list_data_files():
+    """List available data files"""
+    data_dir = Path("data")
+    if not data_dir.exists():
+        print("No data directory found")
+        return
+    
+    print("\n📁 Available Data Files:")
+    print("-" * 60)
+    for f in sorted(data_dir.glob("*.csv")) + sorted(data_dir.glob("*.xlsx")):
+        print(f"  {f.name}")
+
+
+async def main():
+    parser = argparse.ArgumentParser(
+        description=f"RDM Universal Form Filler v{__version__} — {__copyright__}"
+    )
+    parser.add_argument("form", nargs="?", help="Form name (siswa, nilai, guru, absensi)")
+    parser.add_argument("data", nargs="?", help="Data file (csv/xlsx) in data/ folder")
+    parser.add_argument("--list-forms", action="store_true", help="List available forms")
+    parser.add_argument("--list-data", action="store_true", help="List available data files")
+    parser.add_argument("--dry-run", action="store_true", help="Validate only, don't submit")
+    parser.add_argument("--keep-open", action="store_true", help="Keep browser open after completion")
+    parser.add_argument("--version", action="version", version=f"RDM Universal Form Filler v{__version__} — {__copyright__}")
+    # === JEDA/PAUSE FEATURES ===
+    parser.add_argument("--delay", type=float, default=2.0, help="Delay antar operasi (detik), default: 2.0")
+    parser.add_argument("--delay-class", type=float, default=3.0, help="Delay antar kelas (detik), default: 3.0")
+    parser.add_argument("--pause-each-class", action="store_true", help="Jeda manual (tekan Enter) setelah setiap kelas")
+    parser.add_argument("--pause-on-error", action="store_true", help="Jeda manual saat error terjadi")
+
+    args = parser.parse_args()
+    
+    if args.list_forms:
+        list_forms()
+        return
+    
+    if args.list_data:
+        list_data_files()
+        return
+    
+    if not args.form or not args.data:
+        parser.print_help()
+        print("\nExamples:")
+        print("  python main.py siswa siswa.csv")
+        print("  python main.py nilai nilai.csv")
+        print("  python main.py guru guru.csv")
+        print("  python main.py absensi absensi.csv")
+        print("  python main.py --list-forms")
+        print("  python main.py --list-data")
+        return
+    
+    # Load form definition
+    form_file = Path("forms") / f"{args.form}.json"
+    if not form_file.exists():
+        print(f"[ERROR] Form definition not found: {form_file}")
+        print("Run with --list-forms to see available forms")
+        sys.exit(1)
+    
+    with open(form_file, 'r', encoding='utf-8') as f:
+        form_def = FormDefinition(json.load(f))
+    
+    # Load data
+    data_file = Path("data") / args.data
+    if not data_file.exists():
+        print(f"[ERROR] Data file not found: {data_file}")
+        print("Run with --list-data to see available data files")
+        sys.exit(1)
+    
+    data = DataLoader.load(data_file)
+    print(f"[INFO] Loaded {len(data)} records from {data_file}")
+    
+    # Validate required fields
+    required = form_def.get_required_fields()
+    missing_count = 0
+    for i, row in enumerate(data):
+        # Normalize row keys to lowercase for case-insensitive matching
+        row_lower = {}
+        for k, v in row.items():
+            if k is not None:
+                row_lower[k.lower()] = v if v is not None else ''
+        
+        for req in required:
+            req_lower = req.lower()
+            # Check using lowercase keys for case-insensitive matching
+            if req_lower not in row_lower:
+                print(f"[WARNING] Row {i+1}: Missing required field '{req}'")
+                missing_count += 1
+            elif row_lower[req_lower] == '':
+                print(f"[WARNING] Row {i+1}: Required field '{req}' is empty")
+                missing_count += 1
+    
+    if missing_count > 0:
+        print(f"[WARNING] Total {missing_count} missing required fields")
+        if not args.dry_run:
+            confirm = input("Continue anyway? (y/N): ")
+            if confirm.lower() != 'y':
+                print("Aborted.")
+                return
+    
+    if args.dry_run:
+        print("[DRY RUN] Validation complete. No data submitted.")
+        return
+    
+    # Run automation
+    filler_cls = get_filler_class(form_def)
+    async with filler_cls(form_def, data) as filler:
+        # Pass delay/pause args to run() if it's RDMGuruMultiFiller
+        if filler_cls.__name__ == "RDMGuruMultiFiller":
+            await filler.run(
+                keep_open=args.keep_open,
+                delay=args.delay,
+                delay_class=args.delay_class,
+                pause_each_class=args.pause_each_class,
+                pause_on_error=args.pause_on_error,
+            )
+        else:
+            await filler.run(keep_open=args.keep_open)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

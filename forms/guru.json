@@ -1,0 +1,105 @@
+{
+  "name": "guru",
+  "description": "Form Input Data Guru",
+  "url": "http://127.0.0.1:8080/proktor/guru/tambah",
+  "container": "form#form_guru, form[id*='guru']",
+  "fields": {
+    "nip": {
+      "label": "NIP/NUPTK",
+      "selector": "input[name=\"nip\"], input[placeholder*=\"NIP\" i]",
+      "type": "text",
+      "required": true
+    },
+    "nama": {
+      "label": "Nama Lengkap",
+      "selector": "input[name=\"nama\"], input[placeholder*=\"Nama\" i]",
+      "type": "text",
+      "required": true
+    },
+    "nik": {
+      "label": "NIK",
+      "selector": "input[name=\"nik\"], input[placeholder*=\"NIK\" i]",
+      "type": "text",
+      "required": true
+    },
+    "tgl_lahir": {
+      "label": "Tanggal Lahir",
+      "selector": "input[name=\"tgl_lahir\"], input[type=\"date\"]",
+      "type": "date",
+      "required": true
+    },
+    "tempat_lahir": {
+      "label": "Tempat Lahir",
+      "selector": "input[name=\"tempat_lahir\"]",
+      "type": "text",
+      "required": true
+    },
+    "jk": {
+      "label": "Jenis Kelamin",
+      "selector": "select[name=\"jk\"], select[name=\"jenis_kelamin\"]",
+      "type": "select",
+      "required": true,
+      "options": {
+        "L": "Laki-laki",
+        "P": "Perempuan"
+      }
+    },
+    "alamat": {
+      "label": "Alamat",
+      "selector": "textarea[name=\"alamat\"]",
+      "type": "textarea",
+      "required": true
+    },
+    "hp": {
+      "label": "No. HP",
+      "selector": "input[name=\"hp\"]",
+      "type": "text",
+      "required": false
+    },
+    "email": {
+      "label": "Email",
+      "selector": "input[name=\"email\"]",
+      "type": "email",
+      "required": false
+    },
+    "jabatan": {
+      "label": "Jabatan",
+      "selector": "select[name=\"jabatan\"]",
+      "type": "select",
+      "required": true,
+      "options": {
+        "kepala_madrasah": "Kepala Madrasah",
+        "wakil_kepala": "Wakil Kepala Madrasah",
+        "guru_bk": "Guru BK",
+        "guru_mapel": "Guru Mata Pelajaran",
+        "admin": "Administrasi",
+        "lainnya": "Lainnya"
+      }
+    },
+    "mapel_ampu": {
+      "label": "Mata Pelajaran Diampu",
+      "selector": "select[name=\"mapel_ampu\"]",
+      "type": "select",
+      "required": false,
+      "multiple": true
+    },
+    "status_kepegawaian": {
+      "label": "Status Kepegawaian",
+      "selector": "select[name=\"status_kepegawaian\"]",
+      "type": "select",
+      "required": true,
+      "options": {
+        "pns": "PNS",
+        "gtk_non_pns": "GTT/Non-PNS",
+        "honorer": "Honorer",
+        "kontrak": "Kontrak"
+      }
+    }
+  },
+  "buttons": {
+    "submit": "button[type=\"submit\"], button:has-text(\"Simpan\")",
+    "cancel": "button:has-text(\"Batal\")"
+  },
+  "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil", "text=tersimpan"],
+  "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal", "text=Error"]
+}
