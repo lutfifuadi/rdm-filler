@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 # Version info
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 AUTHOR = "Lutfi Fuadi Majid"
 ORG = "Hamiqeis Edukasi Digital"
 
@@ -62,7 +62,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=True,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
@@ -72,6 +72,6 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     # Version info for Windows
-    version='file_version_info.txt',
-    icon='app_icon.ico' if Path('app_icon.ico').exists() else None,
+    # version='file_version_info.txt',
+    # icon='app_icon.ico' if Path('app_icon.ico').exists() else None,
 )
