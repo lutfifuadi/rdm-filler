@@ -821,19 +821,33 @@ class RDMGuiApp(ctk.CTk):
         self.form_display_to_key.clear()
         display_items: List[str] = []
 
-        if FORMS_DIR.exists():
-            for f in sorted(FORMS_DIR.glob("*.json")):
-                try:
-                    with open(f, "r", encoding="utf-8") as fp:
-                        data = json.load(fp)
-                    key = f.stem
-                    desc = data.get("description", key)
-                    display = f"{key} — {desc}"
-                    self.forms_map[key] = data
-                    self.form_display_to_key[display] = key
-                    display_items.append(display)
-                except Exception as exc:
-                    self._append_log(f"[ERROR] Gagal membaca {f.name}: {exc}", "ERROR")
+        # Cek multiple lokasi untuk forms (support frozen & dev)
+        forms_dirs = [FORMS_DIR]
+        if getattr(sys, "frozen", False):
+            # PyInstaller: cek _internal/forms dan folder exe
+            base = Path(sys.executable).resolve().parent
+            forms_dirs.append(base / "_internal" / "forms")
+            forms_dirs.append(base / "forms")
+            # Juga cek sys._MEIPASS (temp extract folder)
+            if hasattr(sys, "_MEIPASS"):
+                forms_dirs.append(Path(sys._MEIPASS) / "forms")
+
+        for forms_dir in forms_dirs:
+            if forms_dir.exists():
+                for f in sorted(forms_dir.glob("*.json")):
+                    try:
+                        with open(f, "r", encoding="utf-8") as fp:
+                            data = json.load(fp)
+                        key = f.stem
+                        desc = data.get("description", key)
+                        display = f"{key} — {desc}"
+                        self.forms_map[key] = data
+                        self.form_display_to_key[display] = key
+                        display_items.append(display)
+                    except Exception as exc:
+                        self._append_log(f"[ERROR] Gagal membaca {f.name}: {exc}", "ERROR")
+                if display_items:
+                    break  # Stop at first valid forms dir
 
         if display_items:
             self.form_menu.configure(values=display_items)
