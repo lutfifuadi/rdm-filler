@@ -78,6 +78,16 @@
       "selector": "textarea[name=\"deskripsi\"]",
       "type": "textarea",
       "required": false
+    },
+    "bobot": {
+      "label": "Bobot",
+      "selector": "input[name=\"bobot\"], input[placeholder*=\"Bobot\" i]",
+      "type": "number",
+      "required": false,
+      "validation": {
+        "min": 0,
+        "max": 100
+      }
     }
   },
   "buttons": {

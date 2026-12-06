@@ -9,6 +9,7 @@ import json
 import csv
 import argparse
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from playwright.async_api import async_playwright
@@ -38,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.1"
+__version__ = "1.0.3"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -96,6 +97,7 @@ FIELD_ALIASES: Dict[str, List[str]] = {
     "ijin": ["ijin", "izin", "i"],
     "alpa": ["alpa", "alpha", "tanpa keterangan", "a"],
     "catatan": ["catatan", "catatan wali kelas", "catatan_wali_kelas", "catatan_walas", "keterangan"],
+    "bobot": ["bobot", "bobot nilai", "weight", "persentase", " prosentase"],
 }
 
 
@@ -321,6 +323,10 @@ def format_duration(seconds: float) -> str:
     return f"{seconds:.1f} detik"
 
 
+class AutomationStopped(Exception):
+    """Raised when automation is stopped cooperatively by the user."""
+
+
 class RDMFormFiller:
     """Main automation class"""
     
@@ -341,6 +347,29 @@ class RDMFormFiller:
         self.walas_class: Optional[str] = None
         self.start_time: Optional[float] = None
         self.elapsed_seconds: Optional[float] = None
+        self.pause_event: Optional[threading.Event] = None
+        self.stop_event: Optional[threading.Event] = None
+
+    async def _check_pause_stop(self):
+        """Check cooperative pause and stop signals."""
+        if self.stop_event and self.stop_event.is_set():
+            raise AutomationStopped("Otomatisasi dihentikan oleh pengguna.")
+        if self.pause_event and self.pause_event.is_set():
+            print("[INFO] ⏸️  Otomatisasi dijeda...")
+            while self.pause_event.is_set():
+                if self.stop_event and self.stop_event.is_set():
+                    raise AutomationStopped("Otomatisasi dihentikan oleh pengguna.")
+                await asyncio.sleep(0.15)
+            print("[INFO] ▶️  Otomatisasi dilanjutkan.")
+
+    async def _sleep_with_check(self, seconds: float):
+        """Sleep in short intervals so pause/stop respond promptly."""
+        remaining = max(0.0, float(seconds))
+        while remaining > 0:
+            await self._check_pause_stop()
+            step = min(0.2, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
     
     async def __aenter__(self):
         await self.start()
@@ -356,6 +385,10 @@ class RDMFormFiller:
         launch_kwargs = {
             "headless": HEADLESS,
             "slow_mo": SLOW_MO,
+        }
+        chromium_launch_kwargs = {
+            **launch_kwargs,
+            "args": ["--start-maximized"] if not HEADLESS else [],
         }
         channel = BROWSER_CHANNEL
 
@@ -382,14 +415,14 @@ class RDMFormFiller:
                                 user_data_dir=str(profile_path),
                                 channel=candidate,
                                 no_viewport=True,
-                                **launch_kwargs
+                                **chromium_launch_kwargs
                             )
                             print(f"[INFO] Menggunakan browser: {candidate} (persistent)")
                         else:
                             self.context = await self.playwright.chromium.launch_persistent_context(
                                 user_data_dir=str(profile_path),
                                 no_viewport=True,
-                                **launch_kwargs
+                                **chromium_launch_kwargs
                             )
                             print("[INFO] Menggunakan browser: chromium (persistent)")
                         break
@@ -413,7 +446,7 @@ class RDMFormFiller:
                     user_data_dir=str(profile_path),
                     channel=chromium_channel,
                     no_viewport=True,
-                    **launch_kwargs
+                    **chromium_launch_kwargs
                 )
                 print(f"[INFO] Menggunakan browser: {chromium_channel or 'chromium'} (persistent)")
             else:
@@ -436,11 +469,11 @@ class RDMFormFiller:
                     try:
                         if candidate:
                             self.browser = await self.playwright.chromium.launch(
-                                channel=candidate, **launch_kwargs
+                                channel=candidate, **chromium_launch_kwargs
                             )
                             print(f"[INFO] Menggunakan browser: {candidate}")
                         else:
-                            self.browser = await self.playwright.chromium.launch(**launch_kwargs)
+                            self.browser = await self.playwright.chromium.launch(**chromium_launch_kwargs)
                             print("[INFO] Menggunakan browser: chromium (bawaan Playwright)")
                         break
                     except Exception:
@@ -456,7 +489,7 @@ class RDMFormFiller:
                 # Chrome, Edge, or Chromium
                 chromium_channel = None if channel == "chromium" else channel
                 self.browser = await self.playwright.chromium.launch(
-                    channel=chromium_channel, **launch_kwargs
+                    channel=chromium_channel, **chromium_launch_kwargs
                 )
                 print(f"[INFO] Menggunakan browser: {chromium_channel or 'chromium'}")
             else:
@@ -698,11 +731,13 @@ class RDMFormFiller:
         print(f"   Keep browser open: {keep_open}")
         
         await self.login()
+        await self._check_pause_stop()
         
         for i, row in enumerate(self.data):
+            await self._check_pause_stop()
             await self.process_row(row, i)
             # Delay between submissions
-            await asyncio.sleep(2)
+            await self._sleep_with_check(2)
         
         self.elapsed_seconds = (
             time.perf_counter() - self.start_time if self.start_time is not None else None
@@ -786,6 +821,7 @@ class RDMWalasFiller(RDMFormFiller):
         is_catatan = "catatan" in self.form_def.name.lower() or "catatan" in target_url.lower()
 
         for i, row in enumerate(self.data, start=1):
+            await self._check_pause_stop()
             nisn_raw = resolve_field_value(row, "nisn")
             nama_raw = resolve_field_value(row, "nama") or resolve_field_value(row, "nama_siswa")
             lookup = _clean_id(nisn_raw) if nisn_raw else (str(nama_raw).strip() if nama_raw else "")
@@ -828,6 +864,7 @@ class RDMWalasFiller(RDMFormFiller):
             await search_loc.first.dispatch_event("keyup")
 
         if self.success_count > 0:
+            await self._check_pause_stop()
             submit_sel = self.form_def.buttons.get(
                 "submit", '.c-body button[type="submit"]:has-text("Simpan")'
             )
@@ -1004,50 +1041,93 @@ async def fetch_walas_info(page) -> Optional[str]:
         return None
 
 
+async def fetch_teacher_classes(page) -> List[Dict[str, str]]:
+    """Extract taught classes and their parent subject (mapel) from RDM guru sidebar."""
+    results: List[Dict[str, str]] = []
+    seen = set()
+    try:
+        raw_links = await page.evaluate(
+            """() => {
+                const items = [];
+                const links = document.querySelectorAll('.c-sidebar a[href*="/apps/guru/kelas/"]');
+                for (const a of links) {
+                    const text = (a.innerText || a.textContent || '').trim();
+                    const href = a.getAttribute('href') || '';
+                    let mapel = '';
+                    const dd = a.closest('.c-sidebar-nav-dropdown, li.nav-item.nav-dropdown');
+                    if (dd) {
+                        const toggle = dd.querySelector(':scope > a.c-sidebar-nav-dropdown-toggle, :scope > a.nav-dropdown-toggle, :scope > a');
+                        if (toggle) mapel = (toggle.innerText || toggle.textContent || '').trim();
+                    }
+                    items.push({ text, href, mapel });
+                }
+                return items;
+            }"""
+        )
+        for item in raw_links or []:
+            kelas = re.sub(r"\s+", " ", (item.get("text") or "")).strip()
+            mapel = re.sub(r"\s+", " ", (item.get("mapel") or "")).strip()
+            mapel = re.sub(r"\s+\d+$", "", mapel).strip()
+            if not kelas:
+                continue
+            key = (kelas.lower(), mapel.lower())
+            if key not in seen:
+                seen.add(key)
+                results.append({"kelas": kelas, "mapel": mapel})
+    except Exception as exc:
+        print(f"[WARNING] Gagal membaca daftar kelas mengajar: {exc}")
+    return results
+
+
+async def _launch_headless_browser(pw):
+    """Launch a headless Chromium-based browser using configured BROWSER_CHANNEL."""
+    launch_kwargs = {"headless": True, "slow_mo": 0}
+    if BROWSER_CHANNEL == "auto":
+        for candidate in ("msedge", "chrome", None):
+            try:
+                return (
+                    await pw.chromium.launch(channel=candidate, **launch_kwargs)
+                    if candidate
+                    else await pw.chromium.launch(**launch_kwargs)
+                )
+            except Exception:
+                if candidate is None:
+                    raise
+    if BROWSER_CHANNEL in ("msedge", "chrome"):
+        return await pw.chromium.launch(channel=BROWSER_CHANNEL, **launch_kwargs)
+    return await pw.chromium.launch(**launch_kwargs)
+
+
+async def _login_headless_page(page, login_url: str, username: str, password: str):
+    """Navigate to login_url and authenticate, raising on invalid credentials or timeout."""
+    page.set_default_timeout(15000)
+    await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
+    await page.fill(SEL_USER, username)
+    await page.fill(SEL_PASS, password)
+    await page.click(SEL_LOGIN_BTN)
+
+    for _ in range(30):
+        err_loc = page.locator(".alert-danger, .swal2-error")
+        if await err_loc.count() > 0 and await err_loc.first.is_visible():
+            raise ValueError("Username atau password salah.")
+        dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
+        if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
+            return
+        await asyncio.sleep(0.35)
+    raise TimeoutError("Login timeout — periksa URL RDM atau koneksi server.")
+
+
 async def verify_login(login_url: str, username: str, password: str) -> Dict[str, Any]:
-    """Verify RDM credentials in a headless browser and return logged-in name & subjects."""
+    """Verify RDM credentials in a headless browser and return logged-in name, subjects, walas & classes."""
     if not username or not password:
         raise ValueError("Username dan Password wajib diisi.")
 
     pw = await async_playwright().start()
     browser = None
     try:
-        launch_kwargs = {"headless": True, "slow_mo": 0}
-        if BROWSER_CHANNEL == "auto":
-            for candidate in ("msedge", "chrome", None):
-                try:
-                    browser = (
-                        await pw.chromium.launch(channel=candidate, **launch_kwargs)
-                        if candidate
-                        else await pw.chromium.launch(**launch_kwargs)
-                    )
-                    break
-                except Exception:
-                    if candidate is None:
-                        raise
-        elif BROWSER_CHANNEL in ("msedge", "chrome"):
-            browser = await pw.chromium.launch(channel=BROWSER_CHANNEL, **launch_kwargs)
-        else:
-            browser = await pw.chromium.launch(**launch_kwargs)
-
+        browser = await _launch_headless_browser(pw)
         page = await browser.new_page()
-        page.set_default_timeout(15000)
-        await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
-        await page.fill(SEL_USER, username)
-        await page.fill(SEL_PASS, password)
-        await page.click(SEL_LOGIN_BTN)
-
-        # Wait until redirected to dashboard or error alert appears
-        for _ in range(30):
-            err_loc = page.locator(".alert-danger, .swal2-error")
-            if await err_loc.count() > 0 and await err_loc.first.is_visible():
-                raise ValueError("Username atau password salah.")
-            dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
-            if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
-                break
-            await asyncio.sleep(0.35)
-        else:
-            raise TimeoutError("Login timeout — periksa URL RDM atau koneksi server.")
+        await _login_headless_page(page, login_url, username, password)
 
         name = ""
         try:
@@ -1058,7 +1138,203 @@ async def verify_login(login_url: str, username: str, password: str) -> Dict[str
             pass
         subjects = await fetch_teacher_subjects(page, login_url.split("/login")[0])
         walas = await fetch_walas_info(page)
-        return {"name": name or username, "subjects": subjects, "walas": walas}
+        classes = await fetch_teacher_classes(page)
+        return {"name": name or username, "subjects": subjects, "walas": walas, "classes": classes}
+    finally:
+        if browser:
+            await browser.close()
+        await pw.stop()
+
+
+async def generate_template_from_rdm(
+    login_url: str,
+    username: str,
+    password: str,
+    output_path: Path,
+    on_progress=None,
+) -> Dict[str, Any]:
+    """Login to RDM, scrape students (NISN & Nama) for every taught class, and save a ready-to-fill .xlsx template."""
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    if not username or not password:
+        raise ValueError("Username dan Password wajib diisi.")
+
+    pw = await async_playwright().start()
+    browser = None
+    try:
+        browser = await _launch_headless_browser(pw)
+        page = await browser.new_page()
+        await _login_headless_page(page, login_url, username, password)
+
+        current_url = page.url or ""
+        base_root = (
+            current_url.split("/apps/")[0].rstrip("/")
+            if "/apps/" in current_url
+            else login_url.split("/login")[0].rstrip("/")
+        )
+
+        raw_classes = await page.evaluate(
+            """() => {
+                const items = [];
+                const links = document.querySelectorAll('.c-sidebar a[href*="/apps/guru/kelas/"]');
+                for (const a of links) {
+                    const text = (a.innerText || a.textContent || '').trim();
+                    const href = a.getAttribute('href') || '';
+                    let mapel = '';
+                    const dd = a.closest('.c-sidebar-nav-dropdown, li.nav-item.nav-dropdown');
+                    if (dd) {
+                        const toggle = dd.querySelector(':scope > a.c-sidebar-nav-dropdown-toggle, :scope > a.nav-dropdown-toggle, :scope > a');
+                        if (toggle) mapel = (toggle.innerText || toggle.textContent || '').trim();
+                    }
+                    items.push({ text, href, mapel });
+                }
+                return items;
+            }"""
+        )
+
+        classes: List[Dict[str, str]] = []
+        seen_urls = set()
+        for item in raw_classes or []:
+            href = item.get("href") or ""
+            kelas = re.sub(r"\s+", " ", (item.get("text") or "")).strip()
+            mapel = re.sub(r"\s+", " ", (item.get("mapel") or "")).strip()
+            mapel = re.sub(r"\s+\d+$", "", mapel).strip()
+            if not kelas or "/kelas//" in href:
+                continue
+            if not href.startswith("http"):
+                href = f"{base_root}/{href.lstrip('/')}"
+            m_kelas = re.search(r"(.*/apps/guru/kelas/[^/?#]+)", href)
+            base_kelas = m_kelas.group(1) if m_kelas else href.rstrip("/").rsplit("/", 1)[0]
+            if base_kelas in seen_urls:
+                continue
+            seen_urls.add(base_kelas)
+            classes.append({"kelas": kelas, "mapel": mapel, "base_url": base_kelas})
+
+        if not classes:
+            raise ValueError("Tidak ditemukan kelas mengajar di sidebar akun ini.")
+
+        all_rows: List[Tuple[str, str, str, str]] = []
+        class_summary: List[Dict[str, Any]] = []
+
+        for idx, cls_info in enumerate(classes, start=1):
+            kelas = cls_info["kelas"]
+            mapel = cls_info["mapel"]
+            base_kelas = cls_info["base_url"]
+            if on_progress:
+                on_progress(idx, len(classes), kelas, mapel)
+
+            sas_url = f"{base_kelas}/sas"
+            await page.goto(sas_url, wait_until="networkidle", timeout=30000)
+            try:
+                await page.wait_for_selector(
+                    ".c-body table tbody tr input.form-control, .c-body table tbody tr:not(:has(.dataTables_empty)) td",
+                    state="visible",
+                    timeout=15000,
+                )
+            except Exception:
+                class_summary.append({"kelas": kelas, "mapel": mapel, "count": 0})
+                continue
+
+            # Expand DataTables length to All (-1) or 100 if DataTables API is not used
+            length_sel = page.locator('.c-body select[name*="_length"]')
+            if await length_sel.count() > 0:
+                try:
+                    await length_sel.first.select_option("-1")
+                    await asyncio.sleep(0.35)
+                except Exception:
+                    try:
+                        await length_sel.first.select_option("100")
+                        await asyncio.sleep(0.35)
+                    except Exception:
+                        pass
+
+            students = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const table = document.querySelector('.c-body table');
+                    if (!table) return out;
+
+                    let rowNodes = [];
+                    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.DataTable && window.jQuery.fn.DataTable.isDataTable(table)) {
+                        try {
+                            rowNodes = Array.from(window.jQuery(table).DataTable().rows().nodes());
+                        } catch (e) {}
+                    }
+                    if (!rowNodes.length) {
+                        rowNodes = Array.from(table.querySelectorAll('tbody tr'));
+                    }
+
+                    for (const tr of rowNodes) {
+                        if (tr.querySelector('.dataTables_empty')) continue;
+                        const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || td.textContent || '').trim());
+                        if (tds.length < 2) continue;
+
+                        let nisn = '';
+                        let nama = '';
+                        for (const cell of tds) {
+                            const clean = cell.replace(/\\s+/g, '');
+                            if (!nisn && /^\\d{6,}$/.test(clean)) {
+                                nisn = clean;
+                            } else if (!nama && cell && !/^\\d+$/.test(clean)) {
+                                nama = cell.replace(/\\s+/g, ' ').trim();
+                            }
+                        }
+                        if (!nisn && tds[1]) nisn = tds[1].replace(/\\s+/g, '');
+                        if (!nama && tds[2]) nama = tds[2].replace(/\\s+/g, ' ').trim();
+                        if (nisn || nama) {
+                            out.push({ nisn, nama });
+                        }
+                    }
+                    return out;
+                }"""
+            )
+
+            count = 0
+            for st in students or []:
+                nisn = (st.get("nisn") or "").strip()
+                nama = (st.get("nama") or "").strip()
+                if not nisn and not nama:
+                    continue
+                all_rows.append((kelas, mapel, nisn, nama))
+                count += 1
+            class_summary.append({"kelas": kelas, "mapel": mapel, "count": count})
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Nilai_Multi_Kelas"
+
+        headers = ["Kelas", "Mapel", "NISN", "Nama", "TP_LM_Ke", "KKTP", "Materi", "Sumatif", "SAS"]
+        ws.append(headers)
+
+        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        header_font = Font(bold=True, color="FFFFFF")
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        for r_idx, (kelas, mapel, nisn, nama) in enumerate(all_rows, start=2):
+            ws.append([kelas, mapel, str(nisn), nama, 1, 70, "Capaian Pembelajaran", "", ""])
+            ws.cell(row=r_idx, column=3).number_format = "@"
+
+        ws.freeze_panes = "A2"
+        col_widths = [14, 24, 16, 34, 12, 10, 26, 12, 12]
+        for col_idx, width in enumerate(col_widths, start=1):
+            col_letter = openpyxl.utils.get_column_letter(col_idx)
+            ws.column_dimensions[col_letter].width = width
+
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        wb.save(output_path)
+
+        return {
+            "output_path": str(output_path),
+            "total_classes": len(classes),
+            "total_students": len(all_rows),
+            "class_summary": class_summary,
+        }
     finally:
         if browser:
             await browser.close()
@@ -1144,7 +1420,8 @@ class RDMGuruMultiFiller(RDMFormFiller):
                 continue
             if not href.startswith("http"):
                 href = f"{base_root}/{href.lstrip('/')}"
-            base_kelas = href.rstrip("/").rsplit("/", 1)[0]
+            m_kelas = re.search(r"(.*/apps/guru/kelas/[^/?#]+)", href)
+            base_kelas = m_kelas.group(1) if m_kelas else href.rstrip("/").rsplit("/", 1)[0]
             if base_kelas in seen_urls:
                 continue
             seen_urls.add(base_kelas)
@@ -1274,6 +1551,7 @@ class RDMGuruMultiFiller(RDMFormFiller):
 
         filled = 0
         for nisn, score in scores:
+            await self._check_pause_stop()
             # === TRY 1: Search by NISN (primary) ===
             found = False
             if has_search:
@@ -1544,6 +1822,62 @@ class RDMGuruMultiFiller(RDMFormFiller):
             print(f"[ERROR] Gagal kirim nilai via API: {e}")
             return False
 
+    async def _set_bobot(
+        self,
+        base_url: str,
+        jam_perminggu: str,
+        bobot_sumatif: str,
+        bobot_sas: str,
+        kelas_name: str = "",
+        mapel_name: str = "",
+    ):
+        """Open /bobot page for the class, fill Jam Perminggu, Sumatif, and SAS weights, and save."""
+        bobot_url = f"{base_url.rstrip('/')}/bobot"
+        label = f"{kelas_name} ({mapel_name})" if mapel_name else kelas_name
+        print(
+            f"[INFO] Mengatur Bobot {label}: Jam/Minggu={jam_perminggu}, "
+            f"Sumatif={bobot_sumatif}, SAS={bobot_sas} ({bobot_url})"
+        )
+        await self.page.goto(bobot_url, wait_until="domcontentloaded", timeout=60000)
+        await self.page.wait_for_selector(".c-body input", state="visible", timeout=20000)
+        await self._check_pause_stop()
+
+        async def _fill_bobot_input(label_keywords: List[str], fallback_idx: int, value: str):
+            loc = None
+            for kw in label_keywords:
+                cand = self.page.locator(
+                    f'.c-body input[name*="{kw}" i]:not([type="hidden"]), '
+                    f'.c-body .form-group:has-text("{kw}") input:not([type="hidden"]), '
+                    f'.c-body .row:has-text("{kw}") input:not([type="hidden"])'
+                )
+                if await cand.count() == 1:
+                    loc = cand.first
+                    break
+            if loc is None:
+                all_inputs = self.page.locator('.c-body input:not([type="hidden"])')
+                if await all_inputs.count() > fallback_idx:
+                    loc = all_inputs.nth(fallback_idx)
+            if loc is None:
+                raise RuntimeError(f"Input '{label_keywords[0]}' tidak ditemukan di halaman Bobot.")
+            await loc.fill(str(value))
+            await loc.dispatch_event("input")
+            await loc.dispatch_event("change")
+            await loc.dispatch_event("keyup")
+
+        await _fill_bobot_input(["jam", "Jumlah Jam"], 0, jam_perminggu)
+        await _fill_bobot_input(["sumatif", "Sumatif"], 1, bobot_sumatif)
+        await _fill_bobot_input(["sas", "SAS"], 2, bobot_sas)
+
+        simpan_btn = self.page.locator(
+            '.c-body button[type="submit"]:has-text("Simpan"), .c-body button:has-text("Simpan")'
+        )
+        if await simpan_btn.count() == 0:
+            raise RuntimeError("Tombol 'Simpan' tidak ditemukan di halaman Bobot.")
+        await simpan_btn.first.click()
+        await self.page.wait_for_load_state("domcontentloaded")
+        await self._sleep_with_check(1.5)
+        print(f"[INFO] ✓ Bobot tersimpan untuk {label}.")
+
     async def run(
         self,
         keep_open: bool = False,
@@ -1551,6 +1885,10 @@ class RDMGuruMultiFiller(RDMFormFiller):
         delay_class: float = 3.0,
         pause_each_class: bool = False,
         pause_on_error: bool = False,
+        set_bobot: bool = False,
+        jam_perminggu: str = "2",
+        bobot_sumatif: str = "7",
+        bobot_sas: str = "3",
     ):
         """Run multi-class Sumatif & SAS automation with jeda/pause support."""
         self.start_time = time.perf_counter()
@@ -1560,6 +1898,10 @@ class RDMGuruMultiFiller(RDMFormFiller):
         self.delay_class = delay_class
         self.pause_each_class = pause_each_class
         self.pause_on_error = pause_on_error
+        self.set_bobot = set_bobot
+        self.jam_perminggu = str(jam_perminggu).strip() or "2"
+        self.bobot_sumatif = str(bobot_sumatif).strip() or "7"
+        self.bobot_sas = str(bobot_sas).strip() or "0"
 
         # Track missing NISN: list of dict {nisn, nama, kelas, mapel, label_type}
         self.missing_nisn = []
@@ -1572,6 +1914,11 @@ class RDMGuruMultiFiller(RDMFormFiller):
         print(f"   ⏱️  Delay operasi: {delay}s | Delay kelas: {delay_class}s"
               f"{' | Pause tiap kelas: ON' if pause_each_class else ''}"
               f"{' | Pause error: ON' if pause_on_error else ''}")
+        if self.set_bobot:
+            print(
+                f"   ⚖️  Atur Bobot: ON (Jam/Minggu={self.jam_perminggu}, "
+                f"Sumatif={self.bobot_sumatif}, SAS={self.bobot_sas})"
+            )
 
         await self.login()
         classes = await self.discover_classes()
@@ -1584,6 +1931,7 @@ class RDMGuruMultiFiller(RDMFormFiller):
 
         processed_classes: List[Dict[str, str]] = []
         for idx, ((kelas_name, mapel_name), payload) in enumerate(grouped.items()):
+            await self._check_pause_stop()
             label = f"{kelas_name} | Mapel: {mapel_name}" if mapel_name else kelas_name
             print(f"\n{'='*60}")
             print(f"📚 Memproses Kelas: {label} ({idx+1}/{len(grouped)})")
@@ -1599,13 +1947,27 @@ class RDMGuruMultiFiller(RDMFormFiller):
 
             try:
                 class_ok = False
+                if self.set_bobot:
+                    await self._check_pause_stop()
+                    await self._set_bobot(
+                        base_url,
+                        self.jam_perminggu,
+                        self.bobot_sumatif,
+                        self.bobot_sas,
+                        kelas_name,
+                        mapel_name,
+                    )
+                    await self._jeda_operasi()
+
                 for tp_ke, meta in payload["sumatif"].items():
+                    await self._check_pause_stop()
                     await self._fill_sumatif_tp(base_url, tp_ke, meta, kelas_name, mapel_name)
                     self.success_count += 1
                     class_ok = True
                     await self._jeda_operasi()
 
                 if payload["sas"]:
+                    await self._check_pause_stop()
                     await self._fill_sas(base_url, payload["sas"], kelas_name, mapel_name)
                     self.success_count += 1
                     class_ok = True
@@ -1678,13 +2040,13 @@ class RDMGuruMultiFiller(RDMFormFiller):
         """Jeda antar operasi (sumatif, sas, kirim)."""
         if self.delay > 0:
             print(f"  ⏳ Jeda {self.delay}s...")
-            await asyncio.sleep(self.delay)
+            await self._sleep_with_check(self.delay)
 
     async def _jeda_kelas(self, current_label: str):
         """Jeda antar kelas."""
         if self.delay_class > 0:
             print(f"  ⏳ Jeda antar kelas {self.delay_class}s (selesai: {current_label})...")
-            await asyncio.sleep(self.delay_class)
+            await self._sleep_with_check(self.delay_class)
 
     async def _pause(self, message: str = "Tekan Enter untuk lanjut..."):
         """Pause manual - tunggu input user."""
@@ -1808,6 +2170,7 @@ class RDMWalasFiller(RDMFormFiller):
         is_catatan = "catatan" in self.form_def.name.lower() or "catatan" in target_url.lower()
 
         for i, row in enumerate(self.data, start=1):
+            await self._check_pause_stop()
             nisn_raw = resolve_field_value(row, "nisn")
             nama_raw = resolve_field_value(row, "nama") or resolve_field_value(row, "nama_siswa")
             lookup = _clean_id(nisn_raw) if nisn_raw else (str(nama_raw).strip() if nama_raw else "")
@@ -1850,6 +2213,7 @@ class RDMWalasFiller(RDMFormFiller):
             await search_loc.first.dispatch_event("keyup")
 
         if self.success_count > 0:
+            await self._check_pause_stop()
             submit_sel = self.form_def.buttons.get(
                 "submit", '.c-body button[type="submit"]:has-text("Simpan")'
             )

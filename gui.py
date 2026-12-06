@@ -7,12 +7,14 @@ Antarmuka grafis modern & ramah pengguna untuk menjalankan otomatisasi RDM tanpa
 import asyncio
 import ctypes
 import json
+import os
 import queue
 import sys
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any, Dict, List, Optional, Tuple
@@ -57,6 +59,343 @@ class QueueWriter:
             self._buffer = ""
 
 
+class LoginSuccessDialog(ctk.CTkToplevel):
+    """Modern modal dialog displaying verified RDM account details."""
+
+    def __init__(
+        self,
+        parent: "RDMGuiApp",
+        name: str,
+        username: str,
+        subjects: Optional[List[str]] = None,
+        walas: Optional[str] = None,
+        classes: Optional[List[Dict[str, str]]] = None,
+    ):
+        super().__init__(parent)
+        self.withdraw()
+        self.title("Login Berhasil")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="x", padx=24, pady=20)
+
+        # Success icon badge
+        badge = ctk.CTkLabel(
+            container,
+            text="✓",
+            width=48,
+            height=48,
+            corner_radius=24,
+            fg_color=("#1f6e43", "#1e5631"),
+            text_color="white",
+            font=ctk.CTkFont(family=parent.font_title.cget("family"), size=24, weight="bold"),
+        )
+        badge.pack(pady=(0, 10))
+
+        ctk.CTkLabel(
+            container,
+            text="Login Berhasil!",
+            font=parent.font_h1,
+        ).pack()
+
+        ctk.CTkLabel(
+            container,
+            text="Akun RDM Anda telah terverifikasi dan siap digunakan.",
+            font=parent.font_small,
+            text_color=("gray45", "gray65"),
+        ).pack(pady=(2, 14))
+
+        # Details card
+        card = ctk.CTkFrame(
+            container,
+            corner_radius=10,
+            fg_color=("gray92", "gray17"),
+            border_width=1,
+            border_color=("gray82", "gray26"),
+        )
+        card.pack(fill="x", pady=(0, 14))
+        card.grid_columnconfigure(1, weight=1)
+
+        rows: List[Tuple[str, str, bool]] = [
+            ("Nama", name or "-", False),
+            ("Username", username or "-", True),
+        ]
+        if subjects:
+            rows.append(("Mapel", ", ".join(subjects), False))
+        if classes:
+            grouped_cls: Dict[str, List[str]] = {}
+            for item in classes:
+                m = (item.get("mapel") or "").strip()
+                k = (item.get("kelas") or "").strip()
+                if k:
+                    grouped_cls.setdefault(m, []).append(k)
+            if len(grouped_cls) > 1:
+                cls_text = "\n".join(
+                    f"{m or 'Umum'}: {', '.join(ks)}" for m, ks in grouped_cls.items()
+                )
+            else:
+                cls_text = ", ".join(k for ks in grouped_cls.values() for k in ks)
+            rows.append((f"Kelas ({len(classes)})", cls_text, False))
+        if walas:
+            rows.append(("Wali Kelas", walas, False))
+
+        for idx, (label, value, is_mono) in enumerate(rows):
+            top_pad = 12 if idx == 0 else 4
+            bot_pad = 12 if idx == len(rows) - 1 else 4
+            ctk.CTkLabel(
+                card,
+                text=label,
+                font=parent.font_small,
+                text_color=("gray45", "gray60"),
+                anchor="w",
+                width=82,
+            ).grid(row=idx, column=0, padx=(14, 8), pady=(top_pad, bot_pad), sticky="nw")
+
+            ctk.CTkLabel(
+                card,
+                text=value,
+                font=parent.font_mono if is_mono else parent.font_body_bold,
+                anchor="w",
+                justify="left",
+                wraplength=290,
+            ).grid(row=idx, column=1, padx=(0, 14), pady=(top_pad, bot_pad), sticky="ew")
+
+        ok_btn = ctk.CTkButton(
+            container,
+            text="OK, Mengerti",
+            height=38,
+            corner_radius=8,
+            font=parent.font_body_bold,
+            fg_color=("#1f6e43", "#1e5631"),
+            hover_color=("#175634", "#174225"),
+            command=self._close,
+        )
+        ok_btn.pack(fill="x")
+
+        self.bind("<Return>", lambda _e: self._close())
+        self.bind("<KP_Enter>", lambda _e: self._close())
+        self.bind("<Escape>", lambda _e: self._close())
+
+        self.minsize(430, 1)
+        self.update_idletasks()
+        req_w = self.winfo_reqwidth()
+        req_h = self.winfo_reqheight()
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+        x = max(0, px + (pw - req_w) // 2)
+        y = max(0, py + (ph - req_h) // 2)
+        self.geometry(f"+{x}+{y}")
+
+        self.deiconify()
+        self.lift()
+        self.grab_set()
+        ok_btn.focus_set()
+
+    def _close(self):
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+
+class ConfirmKirimDialog(ctk.CTkToplevel):
+    """Modern modal confirmation dialog before submitting grades to RDM."""
+
+    def __init__(self, parent: "RDMGuiApp", classes_list: List[Dict[str, str]]):
+        super().__init__(parent)
+        self.withdraw()
+        self.title("Konfirmasi Kirim Nilai")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.result: bool = False
+        self.protocol("WM_DELETE_WINDOW", lambda: self._choose(False))
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="x", padx=24, pady=20)
+
+        # Top icon badge
+        badge = ctk.CTkLabel(
+            container,
+            text="?",
+            width=52,
+            height=52,
+            corner_radius=26,
+            fg_color=("#1f6aa5", "#1a4a7a"),
+            text_color="white",
+            font=ctk.CTkFont(family=parent.font_title.cget("family"), size=24, weight="bold"),
+        )
+        badge.pack(pady=(2, 12))
+
+        ctk.CTkLabel(
+            container,
+            text="Konfirmasi Kirim Nilai",
+            font=parent.font_h1,
+        ).pack()
+
+        ctk.CTkLabel(
+            container,
+            text="Semua nilai untuk kelas berikut sudah berhasil diinput:",
+            font=parent.font_small,
+            text_color=("gray45", "gray65"),
+        ).pack(pady=(3, 14))
+
+        # Class list card (scrollable when many classes)
+        use_scroll = len(classes_list) > 5
+        if use_scroll:
+            list_box = ctk.CTkScrollableFrame(
+                container,
+                height=140,
+                corner_radius=10,
+                fg_color=("gray92", "gray17"),
+                border_width=1,
+                border_color=("gray82", "gray26"),
+            )
+        else:
+            list_box = ctk.CTkFrame(
+                container,
+                corner_radius=10,
+                fg_color=("gray92", "gray17"),
+                border_width=1,
+                border_color=("gray82", "gray26"),
+            )
+        list_box.pack(fill="x", pady=(0, 14))
+
+        for idx, item in enumerate(classes_list):
+            kelas = item.get("kelas", "-")
+            mapel = item.get("mapel", "")
+            row_frame = ctk.CTkFrame(list_box, fg_color="transparent")
+            top_p = 10 if (not use_scroll and idx == 0) else 4
+            bot_p = 10 if (not use_scroll and idx == len(classes_list) - 1) else 4
+            row_frame.pack(fill="x", padx=12, pady=(top_p, bot_p))
+
+            ctk.CTkLabel(
+                row_frame,
+                text="✓",
+                width=22,
+                height=22,
+                corner_radius=11,
+                fg_color=("#1f6e43", "#1e5631"),
+                text_color="white",
+                font=parent.font_small,
+            ).pack(side="left", padx=(0, 10))
+
+            ctk.CTkLabel(
+                row_frame,
+                text=kelas,
+                font=parent.font_body_bold,
+                anchor="w",
+            ).pack(side="left")
+
+            if mapel:
+                ctk.CTkLabel(
+                    row_frame,
+                    text=mapel,
+                    font=parent.font_small,
+                    text_color=("gray40", "gray65"),
+                    anchor="e",
+                ).pack(side="right", padx=(10, 0))
+
+        # Question & option hints
+        ctk.CTkLabel(
+            container,
+            text="Apakah Anda ingin langsung MENGIRIM nilai sekarang?",
+            font=parent.font_body_bold,
+            wraplength=370,
+            justify="center",
+        ).pack(pady=(0, 8))
+
+        hint_card = ctk.CTkFrame(
+            container,
+            corner_radius=8,
+            fg_color=("gray94", "gray15"),
+            border_width=1,
+            border_color=("gray84", "gray24"),
+        )
+        hint_card.pack(fill="x", pady=(0, 18))
+
+        ctk.CTkLabel(
+            hint_card,
+            text="•  Yes  —  Langsung kirim nilai ke RDM (tombol Kirim).",
+            font=parent.font_small,
+            text_color=("gray25", "gray80"),
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(8, 2))
+
+        ctk.CTkLabel(
+            hint_card,
+            text="•  No   —  Biarkan nilai sebagai draf (belum dikirim).",
+            font=parent.font_small,
+            text_color=("gray25", "gray80"),
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(2, 8))
+
+        # Footer buttons: No on LEFT, Yes on RIGHT
+        btn_row = ctk.CTkFrame(container, fg_color="transparent")
+        btn_row.pack(fill="x")
+        btn_row.grid_columnconfigure(0, weight=1)
+        btn_row.grid_columnconfigure(1, weight=1)
+
+        no_btn = ctk.CTkButton(
+            btn_row,
+            text="No  (Simpan Draf)",
+            height=38,
+            corner_radius=8,
+            font=parent.font_body,
+            fg_color=("gray78", "gray26"),
+            hover_color=("gray68", "gray34"),
+            text_color=("gray10", "gray95"),
+            command=lambda: self._choose(False),
+        )
+        no_btn.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+
+        yes_btn = ctk.CTkButton(
+            btn_row,
+            text="Yes, Kirim Nilai",
+            height=38,
+            corner_radius=8,
+            font=parent.font_body_bold,
+            fg_color=("#1f6e43", "#1e5631"),
+            hover_color=("#175634", "#174225"),
+            text_color="white",
+            command=lambda: self._choose(True),
+        )
+        yes_btn.grid(row=0, column=1, padx=(6, 0), sticky="ew")
+
+        self.bind("<Return>", lambda _e: self._choose(True))
+        self.bind("<KP_Enter>", lambda _e: self._choose(True))
+        self.bind("<Escape>", lambda _e: self._choose(False))
+
+        self.minsize(430, 1)
+        self.update_idletasks()
+        req_w = self.winfo_reqwidth()
+        req_h = self.winfo_reqheight()
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+        x = max(0, px + (pw - req_w) // 2)
+        y = max(0, py + (ph - req_h) // 2)
+        self.geometry(f"+{x}+{y}")
+
+        self.deiconify()
+        self.lift()
+        self.grab_set()
+        yes_btn.focus_set()
+
+    def _choose(self, value: bool):
+        self.result = value
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+
 class RDMGuiApp(ctk.CTk):
     """Modern CustomTkinter GUI application for RDM Universal Form Filler."""
 
@@ -74,6 +413,9 @@ class RDMGuiApp(ctk.CTk):
         self.worker_thread: Optional[threading.Thread] = None
         self.is_running = False
         self.keep_open_stop_event: Optional[threading.Event] = None
+        self.pause_event: Optional[threading.Event] = None
+        self.stop_event: Optional[threading.Event] = None
+        self.pause_started_at: Optional[float] = None
 
         self.forms_map: Dict[str, Dict[str, Any]] = {}
         self.form_display_to_key: Dict[str, str] = {}
@@ -97,6 +439,8 @@ class RDMGuiApp(ctk.CTk):
         self.timer_var = tk.StringVar(value="⏱ 00:00")
         self.run_started_at: Optional[float] = None
         self.timer_active = False
+        self.current_time_var = tk.StringVar(value="")
+        self._update_current_time()  # Initial update
 
         # Settings (.env) state
         self.env_rdm_url = tk.StringVar()
@@ -105,6 +449,15 @@ class RDMGuiApp(ctk.CTk):
         self.env_password = tk.StringVar()
         self.show_password_var = tk.BooleanVar(value=False)
         self.prevent_sleep_var = tk.BooleanVar(value=True)
+
+        # Bobot settings (RDM Guru Multi-Kelas)
+        self.set_bobot_var = tk.BooleanVar(value=False)
+        self.bobot_jam_var = tk.StringVar(value="2")
+        self.bobot_sumatif_var = tk.StringVar(value="7")
+        self.bobot_sas_var = tk.StringVar(value="3")
+        self.bobot_preview_var = tk.StringVar(value="(70% / 30%)")
+        self.bobot_sumatif_var.trace_add("write", lambda *_: self._update_bobot_preview())
+        self.bobot_sas_var.trace_add("write", lambda *_: self._update_bobot_preview())
 
         self._build_layout()
         self._apply_prevent_sleep(self.prevent_sleep_var.get())
@@ -297,7 +650,9 @@ class RDMGuiApp(ctk.CTk):
         # --- Bottom Status Bar ---
         status_bar = ctk.CTkFrame(self, height=30, corner_radius=0)
         status_bar.grid(row=2, column=1, sticky="ew")
-        status_bar.grid_columnconfigure(0, weight=1)
+        status_bar.grid_columnconfigure(0, weight=1)  # Status message (expands)
+        status_bar.grid_columnconfigure(1, weight=0)  # Current time (fixed)
+        status_bar.grid_columnconfigure(2, weight=0)  # Version info (fixed)
         ctk.CTkLabel(
             status_bar,
             textvariable=self.status_var,
@@ -305,13 +660,25 @@ class RDMGuiApp(ctk.CTk):
             anchor="w",
         ).grid(row=0, column=0, padx=16, pady=4, sticky="w")
 
+        # Current time in the middle of status bar
+        self.current_time_badge = ctk.CTkLabel(
+            status_bar,
+            textvariable=self.current_time_var,
+            font=self.font_mono,
+            corner_radius=6,
+            fg_color=("gray82", "gray22"),
+            padx=10,
+            pady=2,
+        )
+        self.current_time_badge.grid(row=0, column=1, padx=8, pady=4)
+
         ctk.CTkLabel(
             status_bar,
             text=f"v{rdm_main.__version__}  |  {rdm_main.__copyright__}",
             font=self.font_small,
             text_color=("gray50", "gray55"),
             anchor="e",
-        ).grid(row=0, column=1, padx=16, pady=4, sticky="e")
+        ).grid(row=0, column=2, padx=16, pady=4, sticky="e")
 
     def _show_page(self, page_key: str):
         titles = {
@@ -423,13 +790,27 @@ class RDMGuiApp(ctk.CTk):
             placeholder_text="Pilih file Excel (.xlsx) atau CSV (.csv)...",
         ).grid(row=3, column=1, padx=(0, 8), pady=(4, 14), sticky="ew")
 
+        file_btn_box = ctk.CTkFrame(card_src, fg_color="transparent")
+        file_btn_box.grid(row=3, column=2, padx=(0, 16), pady=(4, 14), sticky="e")
+
         ctk.CTkButton(
-            card_src,
+            file_btn_box,
             text="Pilih File...",
-            width=110,
+            width=96,
             font=self.font_body_bold,
             command=self._browse_data_file,
-        ).grid(row=3, column=2, padx=(0, 16), pady=(4, 14))
+        ).pack(side="left", padx=(0, 6))
+
+        self.btn_gen_template = ctk.CTkButton(
+            file_btn_box,
+            text="📥 Template RDM",
+            width=128,
+            font=self.font_body_bold,
+            fg_color=("#1f6e43", "#1e5631"),
+            hover_color=("#175634", "#174225"),
+            command=self._start_generate_template,
+        )
+        self.btn_gen_template.pack(side="left")
 
         # Card 2: Execution Options
         card_opt = ctk.CTkFrame(page, corner_radius=12)
@@ -486,7 +867,46 @@ class RDMGuiApp(ctk.CTk):
             font=self.font_body,
             dropdown_font=self.font_body,
             width=120,
-        ).grid(row=2, column=3, padx=(0, 16), pady=(8, 14), sticky="w")
+        ).grid(row=2, column=3, padx=(0, 16), pady=(8, 10), sticky="w")
+
+        # Row 3: Optional Bobot Settings for Guru Multi-Kelas
+        bobot_row = ctk.CTkFrame(card_opt, fg_color="transparent")
+        bobot_row.grid(row=3, column=0, columnspan=4, padx=16, pady=(0, 14), sticky="ew")
+
+        ctk.CTkSwitch(
+            bobot_row,
+            text="Atur Bobot Nilai",
+            font=self.font_body,
+            variable=self.set_bobot_var,
+            command=self._toggle_bobot_inputs,
+        ).pack(side="left", padx=(0, 14))
+
+        ctk.CTkLabel(bobot_row, text="Jam/Minggu:", font=self.font_small).pack(side="left", padx=(0, 4))
+        self.bobot_jam_entry = ctk.CTkEntry(
+            bobot_row, textvariable=self.bobot_jam_var, width=48, font=self.font_body, justify="center"
+        )
+        self.bobot_jam_entry.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(bobot_row, text="Sumatif:", font=self.font_small).pack(side="left", padx=(0, 4))
+        self.bobot_sumatif_entry = ctk.CTkEntry(
+            bobot_row, textvariable=self.bobot_sumatif_var, width=48, font=self.font_body, justify="center"
+        )
+        self.bobot_sumatif_entry.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(bobot_row, text="SAS:", font=self.font_small).pack(side="left", padx=(0, 4))
+        self.bobot_sas_entry = ctk.CTkEntry(
+            bobot_row, textvariable=self.bobot_sas_var, width=48, font=self.font_body, justify="center"
+        )
+        self.bobot_sas_entry.pack(side="left", padx=(0, 10))
+
+        self.bobot_preview_label = ctk.CTkLabel(
+            bobot_row,
+            textvariable=self.bobot_preview_var,
+            font=self.font_small,
+            text_color=("gray45", "gray65"),
+        )
+        self.bobot_preview_label.pack(side="left")
+        self._toggle_bobot_inputs()
 
         # Action Buttons + Progressbar
         action_bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -498,36 +918,67 @@ class RDMGuiApp(ctk.CTk):
 
         self.btn_start = ctk.CTkButton(
             btn_row,
-            text="▶  Mulai Otomatisasi",
+            text="▶  Mulai",
             height=38,
+            width=100,
             font=self.font_body_bold,
             command=lambda: self._start_automation(dry_run=False),
         )
-        self.btn_start.pack(side="left", padx=(0, 8))
+        self.btn_start.pack(side="left", padx=(0, 6))
 
         self.btn_dry_run = ctk.CTkButton(
             btn_row,
-            text="✓  Validasi Data (Dry Run)",
+            text="✓  Validasi",
             height=38,
+            width=105,
             font=self.font_body,
             fg_color=("gray75", "gray28"),
             hover_color=("gray65", "gray36"),
             text_color=("gray10", "gray95"),
             command=lambda: self._start_automation(dry_run=True),
         )
-        self.btn_dry_run.pack(side="left", padx=(0, 8))
+        self.btn_dry_run.pack(side="left", padx=(0, 6))
+
+        self.btn_pause = ctk.CTkButton(
+            btn_row,
+            text="||  Jeda",
+            height=38,
+            width=92,
+            font=self.font_body_bold,
+            fg_color=("#d97706", "#b45309"),
+            hover_color=("#b45309", "#92400e"),
+            text_color="white",
+            state="disabled",
+            command=self._toggle_pause,
+        )
+        self.btn_pause.pack(side="left", padx=(0, 6))
+
+        self.btn_stop = ctk.CTkButton(
+            btn_row,
+            text="■  Stop",
+            height=38,
+            width=85,
+            font=self.font_body_bold,
+            fg_color="#b83b3b",
+            hover_color="#962d2d",
+            text_color="white",
+            state="disabled",
+            command=self._stop_automation,
+        )
+        self.btn_stop.pack(side="left", padx=(0, 6))
 
         self.btn_close_browser = ctk.CTkButton(
             btn_row,
-            text="Tutup Browser",
+            text="✕  Tutup",
             height=38,
+            width=92,
             font=self.font_body_bold,
             fg_color="#b83b3b",
             hover_color="#962d2d",
             state="disabled",
             command=self._close_kept_browser,
         )
-        self.btn_close_browser.pack(side="left", padx=(0, 8))
+        self.btn_close_browser.pack(side="left", padx=(0, 6))
 
         ctk.CTkButton(
             btn_row,
@@ -648,6 +1099,18 @@ class RDMGuiApp(ctk.CTk):
             text_color=("gray10", "gray95"),
             command=self._load_env_settings,
         ).pack(side="left")
+
+        # Update check button
+        self.btn_update_check = ctk.CTkButton(
+            btn_box,
+            text="🔄 Cek Update",
+            height=36,
+            font=self.font_body,
+            fg_color=("#1f6aa5", "#1f6aa5"),
+            hover_color=("#1a5a8a", "#1a5a8a"),
+            command=self._start_update_check,
+        )
+        self.btn_update_check.pack(side="left", padx=(10, 0))
 
         self.login_status_var = tk.StringVar(value="")
         self.login_status_label = ctk.CTkLabel(
@@ -799,6 +1262,61 @@ class RDMGuiApp(ctk.CTk):
             daemon=True,
         ).start()
 
+    def _start_update_check(self):
+        """Start checking for application updates from GitHub."""
+        self.btn_update_check.configure(state="disabled", text="⏳ Mengecek...")
+        self.status_var.set("⏳ Mengecek update aplikasi...")
+        self._append_log("[INFO] Mengecek versi terbaru dari GitHub...")
+
+        threading.Thread(
+            target=self._update_check_worker,
+            daemon=True,
+        ).start()
+
+    def _update_check_worker(self):
+        """Background worker to check for updates."""
+        try:
+            import urllib.request
+            import json
+            
+            # Try to get latest release from GitHub API
+            # Using a generic approach - user needs to configure repo URL
+            repo_url = "https://api.github.com/repos/OWNER/REPO/releases/latest"
+            # TODO: Make this configurable or detect from git remote
+            
+            req = urllib.request.Request(repo_url, headers={'User-Agent': 'RDM-Auto-Filler'})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                data = json.load(response)
+                latest_version = data.get('tag_name', '').lstrip('v')
+                html_url = data.get('html_url', '')
+                body = data.get('body', '')
+                
+            current_version = rdm_main.__version__
+            
+            if self._version_greater(latest_version, current_version):
+                self.log_queue.put(("update_available", {
+                    "current": current_version,
+                    "latest": latest_version,
+                    "url": html_url,
+                    "changelog": body[:500] if body else "",
+                }, None))
+            else:
+                self.log_queue.put(("update_none", f"Anda sudah menggunakan versi terbaru (v{current_version}).", None))
+        except Exception as exc:
+            self.log_queue.put(("update_error", f"Gagal cek update: {exc}", None))
+        finally:
+            self.log_queue.put(("update_check_done", None, None))
+
+    def _version_greater(self, v1: str, v2: str) -> bool:
+        """Compare semantic versions (simple)."""
+        def parse(v):
+            return [int(x) for x in v.split('.') if x.isdigit()]
+        p1, p2 = parse(v1), parse(v2)
+        for a, b in zip(p1, p2):
+            if a != b:
+                return a > b
+        return len(p1) > len(p2)
+
     def _login_check_worker(self, login_url: str, username: str, password: str):
         try:
             res = asyncio.run(rdm_main.verify_login(login_url, username, password))
@@ -806,12 +1324,24 @@ class RDMGuiApp(ctk.CTk):
                 name = res.get("name", username)
                 subjects = res.get("subjects", [])
                 walas = res.get("walas")
+                classes = res.get("classes", [])
             else:
                 name = str(res)
                 subjects = []
                 walas = None
+                classes = []
             self.log_queue.put(
-                ("login_ok", {"name": name, "username": username, "subjects": subjects, "walas": walas}, None)
+                (
+                    "login_ok",
+                    {
+                        "name": name,
+                        "username": username,
+                        "subjects": subjects,
+                        "walas": walas,
+                        "classes": classes,
+                    },
+                    None,
+                )
             )
         except Exception as exc:
             self.log_queue.put(("login_err", str(exc), None))
@@ -891,6 +1421,67 @@ class RDMGuiApp(ctk.CTk):
         if filepath:
             self.data_file_var.set(filepath)
 
+    def _start_generate_template(self):
+        if self.is_running:
+            messagebox.showwarning("Sedang Berjalan", "Tunggu proses otomatisasi selesai terlebih dahulu.")
+            return
+
+        login_url = self.env_login_url.get().strip()
+        username = self.env_username.get().strip()
+        password = self.env_password.get().strip()
+        if not login_url or not username or not password:
+            messagebox.showerror(
+                "Akun Belum Diisi",
+                "Isi Login URL, Username, dan Password di menu 'Pengaturan Akun' terlebih dahulu.",
+            )
+            self._show_page("settings")
+            return
+
+        default_name = f"template_rdm_{username}.xlsx"
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        save_path = filedialog.asksaveasfilename(
+            title="Simpan Template Nilai RDM",
+            initialdir=str(DATA_DIR),
+            initialfile=default_name,
+            defaultextension=".xlsx",
+            filetypes=[("Excel Workbook", "*.xlsx")],
+        )
+        if not save_path:
+            return
+
+        rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
+        self.btn_gen_template.configure(state="disabled", text="⏳ Mengambil...")
+        self.progress.start()
+        self.status_var.set("Login ke RDM dan mengambil daftar kelas & siswa...")
+        self._append_log(f"[INFO] Membuat template dari RDM untuk akun {username}...")
+
+        threading.Thread(
+            target=self._generate_template_worker,
+            args=(login_url, username, password, Path(save_path)),
+            daemon=True,
+        ).start()
+
+    def _generate_template_worker(self, login_url: str, username: str, password: str, output_path: Path):
+        def _on_prog(idx: int, total: int, kelas: str, mapel: str):
+            label = f"{kelas} ({mapel})" if mapel else kelas
+            self.log_queue.put(
+                ("template_progress", f"Mengambil siswa kelas {idx}/{total}: {label}...", None)
+            )
+
+        try:
+            res = asyncio.run(
+                rdm_main.generate_template_from_rdm(
+                    login_url=login_url,
+                    username=username,
+                    password=password,
+                    output_path=output_path,
+                    on_progress=_on_prog,
+                )
+            )
+            self.log_queue.put(("template_ok", res, None))
+        except Exception as exc:
+            self.log_queue.put(("template_err", str(exc), None))
+
     def _clear_log(self):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
@@ -929,14 +1520,48 @@ class RDMGuiApp(ctk.CTk):
 
         return missing_count, warnings
 
+    def _toggle_bobot_inputs(self):
+        state = "normal" if self.set_bobot_var.get() else "disabled"
+        for entry in (self.bobot_jam_entry, self.bobot_sumatif_entry, self.bobot_sas_entry):
+            entry.configure(state=state)
+        self._update_bobot_preview()
+
+    def _update_bobot_preview(self):
+        try:
+            s = float((self.bobot_sumatif_var.get() or "0").strip())
+            a = float((self.bobot_sas_var.get() or "0").strip())
+            total = s + a
+            if s < 0 or a < 0 or total <= 0:
+                self.bobot_preview_var.set("(Rasio tidak valid)")
+            else:
+                p_sum = round((s / total) * 100)
+                p_sas = 100 - p_sum
+                self.bobot_preview_var.set(f"(Bobot: {p_sum}% / {p_sas}%)")
+        except ValueError:
+            self.bobot_preview_var.set("(Isi angka rasio)")
+
     def _set_running_ui(self, running: bool):
         self.is_running = running
         state = "disabled" if running else "normal"
         self.btn_start.configure(state=state)
         self.btn_dry_run.configure(state=state)
         if running:
+            self.btn_pause.configure(
+                state="normal",
+                text="||  Jeda",
+                fg_color=("#d97706", "#b45309"),
+                hover_color=("#b45309", "#92400e"),
+            )
+            self.btn_stop.configure(state="normal")
             self.progress.start()
         else:
+            self.btn_pause.configure(
+                state="disabled",
+                text="||  Jeda",
+                fg_color=("#d97706", "#b45309"),
+                hover_color=("#b45309", "#92400e"),
+            )
+            self.btn_stop.configure(state="disabled")
             self.progress.stop()
             self.progress.set(0)
             self.btn_close_browser.configure(state="disabled")
@@ -996,7 +1621,30 @@ class RDMGuiApp(ctk.CTk):
         rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
         keep_open = self.keep_open_var.get()
 
+        bobot_cfg = {
+            "enabled": bool(self.set_bobot_var.get()),
+            "jam": self.bobot_jam_var.get().strip(),
+            "sumatif": self.bobot_sumatif_var.get().strip(),
+            "sas": self.bobot_sas_var.get().strip(),
+        }
+        if bobot_cfg["enabled"]:
+            try:
+                jam_val = float(bobot_cfg["jam"])
+                sum_val = float(bobot_cfg["sumatif"])
+                sas_val = float(bobot_cfg["sas"])
+                if jam_val < 0 or sum_val < 0 or sas_val < 0 or (sum_val + sas_val) <= 0:
+                    raise ValueError("Nilai bobot harus >= 0 dan total Sumatif + SAS > 0.")
+            except ValueError as exc:
+                messagebox.showerror(
+                    "Pengaturan Bobot Tidak Valid",
+                    f"Periksa kembali input Jam/Minggu, Sumatif, dan SAS:\n{exc}",
+                )
+                return
+
         self.keep_open_stop_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.stop_event = threading.Event()
+        self.pause_started_at = None
         self.run_started_at = time.perf_counter()
         self.timer_active = True
         self.timer_var.set("⏱ 00:00")
@@ -1007,7 +1655,7 @@ class RDMGuiApp(ctk.CTk):
 
         self.worker_thread = threading.Thread(
             target=self._run_worker,
-            args=(form_def, data, keep_open, self.keep_open_stop_event),
+            args=(form_def, data, keep_open, self.keep_open_stop_event, self.pause_event, self.stop_event, bobot_cfg),
             daemon=True,
         )
         self.worker_thread.start()
@@ -1017,7 +1665,10 @@ class RDMGuiApp(ctk.CTk):
         form_def: rdm_main.FormDefinition,
         data: List[Dict[str, Any]],
         keep_open: bool,
+        keep_open_stop_event: threading.Event,
+        pause_event: threading.Event,
         stop_event: threading.Event,
+        bobot_cfg: Dict[str, Any],
     ):
         old_stdout, old_stderr = sys.stdout, sys.stderr
         stdout_writer = QueueWriter(self.log_queue, "INFO")
@@ -1027,9 +1678,16 @@ class RDMGuiApp(ctk.CTk):
 
         try:
             t0 = time.perf_counter()
-            asyncio.run(self._async_execute(form_def, data, keep_open, stop_event, t0))
+            asyncio.run(
+                self._async_execute(
+                    form_def, data, keep_open, keep_open_stop_event, pause_event, stop_event, bobot_cfg, t0
+                )
+            )
             elapsed = time.perf_counter() - t0
             self.log_queue.put(("done", f"Selesai dalam {rdm_main.format_duration(elapsed)}.", None))
+        except rdm_main.AutomationStopped:
+            self.log_queue.put(("log", "[INFO] ⏹️  Otomatisasi dihentikan oleh pengguna.", "WARNING"))
+            self.log_queue.put(("done", "Otomatisasi dihentikan oleh pengguna.", None))
         except Exception as exc:
             self.log_queue.put(("log", f"[ERROR] Terjadi kesalahan: {exc}", "ERROR"))
             self.log_queue.put(("done", f"Gagal: {exc}", str(exc)))
@@ -1044,11 +1702,16 @@ class RDMGuiApp(ctk.CTk):
         form_def: rdm_main.FormDefinition,
         data: List[Dict[str, Any]],
         keep_open: bool,
+        keep_open_stop_event: threading.Event,
+        pause_event: threading.Event,
         stop_event: threading.Event,
+        bobot_cfg: Dict[str, Any],
         t0: float,
     ):
         filler_cls = rdm_main.get_filler_class(form_def)
         async with filler_cls(form_def, data) as filler:
+            filler.pause_event = pause_event
+            filler.stop_event = stop_event
             filler.on_user_info = lambda name, uname, subjects=None, walas=None: self.log_queue.put(
                 ("user_info", {"name": name, "username": uname, "subjects": subjects or [], "walas": walas}, None)
             )
@@ -1059,18 +1722,76 @@ class RDMGuiApp(ctk.CTk):
                     self.log_queue.put(
                         ("confirm_kirim", {"classes": classes_list, "event": confirm_event, "result": result}, None)
                     )
-                    while not confirm_event.is_set() and not stop_event.is_set():
+                    while not confirm_event.is_set() and not stop_event.is_set() and not keep_open_stop_event.is_set():
                         await asyncio.sleep(0.1)
+                    if stop_event.is_set():
+                        raise rdm_main.AutomationStopped("Otomatisasi dihentikan oleh pengguna.")
                     return result["ok"]
 
                 filler.on_confirm_kirim = _confirm_kirim_cb
-            await filler.run(keep_open=keep_open)
-            if keep_open:
+            try:
+                if isinstance(filler, rdm_main.RDMGuruMultiFiller):
+                    await filler.run(
+                        keep_open=keep_open,
+                        set_bobot=bool(bobot_cfg.get("enabled", False)),
+                        jam_perminggu=bobot_cfg.get("jam", "2"),
+                        bobot_sumatif=bobot_cfg.get("sumatif", "7"),
+                        bobot_sas=bobot_cfg.get("sas", "3"),
+                    )
+                else:
+                    await filler.run(keep_open=keep_open)
+            except rdm_main.AutomationStopped:
+                filler.keep_open = False
+                raise
+            if keep_open and not stop_event.is_set():
                 elapsed = time.perf_counter() - t0
                 self.log_queue.put(("browser_kept_open", elapsed, None))
-                while not stop_event.is_set():
+                while not keep_open_stop_event.is_set() and not stop_event.is_set():
                     await asyncio.sleep(0.25)
                 await filler.close()
+
+    def _toggle_pause(self):
+        if not self.is_running or not self.pause_event:
+            return
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            if self.pause_started_at is not None and self.run_started_at is not None:
+                self.run_started_at += time.perf_counter() - self.pause_started_at
+                self.pause_started_at = None
+            self.timer_active = True
+            self.progress.start()
+            self.btn_pause.configure(
+                text="||  Jeda",
+                fg_color=("#d97706", "#b45309"),
+                hover_color=("#b45309", "#92400e"),
+            )
+            self.status_var.set("Melanjutkan otomatisasi...")
+        else:
+            self.pause_event.set()
+            self.pause_started_at = time.perf_counter()
+            self.timer_active = False
+            self.progress.stop()
+            self.btn_pause.configure(
+                text="▶  Lanjut",
+                fg_color=("#1f6e43", "#1e5631"),
+                hover_color=("#175634", "#174225"),
+            )
+            self.status_var.set("Otomatisasi dijeda. Klik 'Lanjut' untuk meneruskan.")
+
+    def _stop_automation(self):
+        if not self.is_running:
+            return
+        self._append_log("[INFO] Menghentikan otomatisasi...", "WARNING")
+        self.status_var.set("Menghentikan otomatisasi...")
+        self.timer_active = False
+        self.btn_pause.configure(state="disabled")
+        self.btn_stop.configure(state="disabled")
+        if self.stop_event:
+            self.stop_event.set()
+        if self.pause_event:
+            self.pause_event.clear()
+        if self.keep_open_stop_event:
+            self.keep_open_stop_event.set()
 
     def _close_kept_browser(self):
         if self.keep_open_stop_event and not self.keep_open_stop_event.is_set():
@@ -1085,6 +1806,21 @@ class RDMGuiApp(ctk.CTk):
         if hours > 0:
             return f"{hours:02d}:{mins:02d}:{secs:02d}"
         return f"{mins:02d}:{secs:02d}"
+
+    def _update_current_time(self):
+        """Update current time display with day name (Indonesian)."""
+        now = datetime.now()
+        hari_list = [
+            "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"
+        ]
+        bulan_list = [
+            "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"
+        ]
+        hari = hari_list[now.weekday()]
+        bulan = bulan_list[now.month - 1]
+        self.current_time_var.set(f"🕐 {hari}, {now.day} {bulan} {now.year} {now.strftime('%H:%M:%S')}")
+        self.after(1000, self._update_current_time)
 
     def _update_user_badges(
         self,
@@ -1132,22 +1868,56 @@ class RDMGuiApp(ctk.CTk):
                     self._update_user_badges(name, uname, subjects, walas)
                 elif kind == "confirm_kirim":
                     classes_list = payload.get("classes", [])
-                    lines = [
-                        f"• {c['kelas']} ({c['mapel']})" if c.get("mapel") else f"• {c['kelas']}"
-                        for c in classes_list
-                    ]
-                    msg = (
-                        "Semua nilai untuk kelas berikut sudah berhasil diinput:\n\n"
-                        + "\n".join(lines)
-                        + "\n\nApakah Anda ingin langsung MENGIRIM nilai (klik tombol Kirim) sekarang?\n\n"
-                        "• Pilih 'Yes' untuk langsung kirim nilai ke RDM.\n"
-                        "• Pilih 'No' untuk membiarkan nilai sebagai draf (belum dikirim)."
-                    )
+                    ans = False
                     try:
-                        ans = messagebox.askyesno("Konfirmasi Kirim Nilai", msg)
+                        dlg = ConfirmKirimDialog(self, classes_list)
+                        dlg.wait_window()
+                        ans = dlg.result
                     finally:
-                        payload["result"]["ok"] = bool(ans) if "ans" in locals() else False
+                        payload["result"]["ok"] = bool(ans)
                         payload["event"].set()
+                elif kind == "template_progress":
+                    self.status_var.set(payload)
+                    self._append_log(f"[INFO] {payload}")
+                elif kind == "template_ok":
+                    self.progress.stop()
+                    self.progress.set(1)
+                    self.btn_gen_template.configure(state="normal", text="📥 Template RDM")
+                    out_path = payload.get("output_path", "")
+                    total_cls = payload.get("total_classes", 0)
+                    total_st = payload.get("total_students", 0)
+                    summary_lines = payload.get("class_summary", [])
+                    if out_path:
+                        self.data_file_var.set(out_path)
+                    for item in summary_lines:
+                        lbl = f"{item['kelas']} ({item['mapel']})" if item.get("mapel") else item["kelas"]
+                        self._append_log(f"  ✓ {lbl}: {item['count']} siswa", "SUCCESS")
+                    self._append_log(
+                        f"[SUCCESS] Template RDM selesai ({total_cls} kelas, {total_st} siswa): {out_path}",
+                        "SUCCESS",
+                    )
+                    self.status_var.set(f"Template siap: {total_cls} kelas, {total_st} siswa.")
+                    open_now = messagebox.askyesno(
+                        "Template Berhasil Dibuat",
+                        f"Template nilai berhasil dibuat dari RDM!\n\n"
+                        f"• Jumlah Kelas: {total_cls}\n"
+                        f"• Total Siswa: {total_st}\n"
+                        f"• File: {out_path}\n\n"
+                        "File sudah otomatis dipilih pada kolom 'File Data'.\n"
+                        "Buka file Excel sekarang untuk mengisi nilai?",
+                    )
+                    if open_now and out_path:
+                        try:
+                            os.startfile(out_path)
+                        except Exception:
+                            pass
+                elif kind == "template_err":
+                    self.progress.stop()
+                    self.progress.set(0)
+                    self.btn_gen_template.configure(state="normal", text="📥 Template RDM")
+                    self._append_log(f"[ERROR] Gagal membuat template RDM: {payload}", "ERROR")
+                    self.status_var.set("Gagal membuat template RDM.")
+                    messagebox.showerror("Gagal Membuat Template", str(payload))
                 elif kind == "login_ok":
                     self.login_progress.stop()
                     self.login_progress.set(1)
@@ -1156,20 +1926,25 @@ class RDMGuiApp(ctk.CTk):
                     uname = payload.get("username", "")
                     subjects = payload.get("subjects", [])
                     walas = payload.get("walas")
+                    classes = payload.get("classes", [])
                     self._update_user_badges(name, uname, subjects, walas)
                     mapel_info = f" | Mapel: {', '.join(subjects)}" if subjects else ""
+                    kelas_names = [c.get("kelas", "") for c in classes if c.get("kelas")]
+                    kelas_info = f" | {len(kelas_names)} Kelas Mengajar" if kelas_names else ""
                     walas_info = f" | Wali Kelas: {walas}" if walas else ""
                     self.login_status_var.set(
-                        f"✓ Login berhasil! Terhubung sebagai {name} ({uname}){mapel_info}{walas_info}."
+                        f"✓ Login berhasil! Terhubung sebagai {name} ({uname}){mapel_info}{kelas_info}{walas_info}."
                     )
                     self.login_status_label.configure(text_color=("#1f6e43", "#51cf66"))
                     self.status_var.set(f"Terhubung sebagai {name}.")
-                    dialog_msg = f"Akun terverifikasi!\n\nNama: {name}\nUsername: {uname}"
-                    if subjects:
-                        dialog_msg += f"\nMapel: {', '.join(subjects)}"
-                    if walas:
-                        dialog_msg += f"\nWali Kelas: {walas}"
-                    messagebox.showinfo("Login Berhasil", dialog_msg)
+                    LoginSuccessDialog(
+                        self,
+                        name=name,
+                        username=uname,
+                        subjects=subjects,
+                        walas=walas,
+                        classes=classes,
+                    )
                 elif kind == "login_err":
                     self.login_progress.stop()
                     self.login_progress.set(0)
@@ -1193,6 +1968,8 @@ class RDMGuiApp(ctk.CTk):
                         dur_text = "-"
                     self.progress.stop()
                     self.progress.set(1)
+                    self.btn_pause.configure(state="disabled")
+                    self.btn_stop.configure(state="disabled")
                     self.btn_close_browser.configure(state="normal")
                     self.status_var.set(
                         f"Selesai dalam {dur_text}. Browser dibiarkan terbuka — klik 'Tutup Browser' jika sudah selesai."
@@ -1209,6 +1986,26 @@ class RDMGuiApp(ctk.CTk):
                     self.status_var.set(payload)
                     if extra:
                         messagebox.showerror("Otomatisasi Gagal", extra)
+                elif kind == "update_available":
+                    self.status_var.set(f"🔄 Update tersedia: v{payload['latest']}")
+                    self._append_log(f"[INFO] Versi baru tersedia: v{payload['latest']} (saat ini v{payload['current']})", "SUCCESS")
+                    msg = f"Versi baru tersedia: v{payload['latest']}\nVersi saat ini: v{payload['current']}"
+                    if payload.get('changelog'):
+                        msg += f"\n\nPerubahan:\n{payload['changelog']}"
+                    msg += f"\n\nBuka halaman release?"
+                    if messagebox.askyesno("Update Tersedia", msg):
+                        import webbrowser
+                        webbrowser.open(payload['url'])
+                elif kind == "update_none":
+                    self.status_var.set(payload)
+                    self._append_log(f"[INFO] {payload}", "SUCCESS")
+                    messagebox.showinfo("Tidak Ada Update", payload)
+                elif kind == "update_error":
+                    self.status_var.set("Gagal cek update")
+                    self._append_log(f"[ERROR] {payload}", "ERROR")
+                    messagebox.showerror("Gagal Cek Update", payload)
+                elif kind == "update_check_done":
+                    self.btn_update_check.configure(state="normal", text="🔄 Cek Update")
         except queue.Empty:
             pass
         finally:
@@ -1216,8 +2013,13 @@ class RDMGuiApp(ctk.CTk):
 
     def _on_close(self):
         self._apply_prevent_sleep(False)
-        if self.is_running and self.keep_open_stop_event and not self.keep_open_stop_event.is_set():
-            self.keep_open_stop_event.set()
+        if self.is_running:
+            if self.stop_event and not self.stop_event.is_set():
+                self.stop_event.set()
+            if self.pause_event:
+                self.pause_event.clear()
+            if self.keep_open_stop_event and not self.keep_open_stop_event.is_set():
+                self.keep_open_stop_event.set()
         self.destroy()
 
 
