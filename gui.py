@@ -23,6 +23,7 @@ import customtkinter as ctk
 from dotenv import dotenv_values, set_key
 
 import main as rdm_main
+from security import SecurityManager
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -463,6 +464,7 @@ class RDMGuiApp(ctk.CTk):
         self._apply_prevent_sleep(self.prevent_sleep_var.get())
         self._load_forms()
         self._load_env_settings()
+        self._init_security()  # Initialize single-login enforcement
         self._show_page("run")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -716,6 +718,32 @@ class RDMGuiApp(ctk.CTk):
                 else ES_CONTINUOUS
             )
             ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
+
+    def _init_security(self):
+        """Initialize single-login enforcement (mutex + credential fingerprint)."""
+        self.security = None
+        try:
+            # Build config from .env
+            from dotenv import dotenv_values
+            env_values = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
+            config = {
+                "ENFORCE_SINGLE_LOGIN": env_values.get("ENFORCE_SINGLE_LOGIN", "true"),
+            }
+            self.security = SecurityManager(config=config)
+
+            # Acquire app mutex (prevent multiple instances on same machine)
+            if not self.security.acquire_mutex():
+                messagebox.showerror(
+                    "Aplikasi Sudah Berjalan",
+                    "RDM Auto Filler sudah berjalan di latar belakang.\n\nHanya diperbolehkan satu instance per komputer."
+                )
+                self.after(100, self.destroy)
+                return
+
+            # Start heartbeat to keep lock file fresh
+            self._security_heartbeat()
         except Exception:
             pass
 
@@ -1246,6 +1274,14 @@ class RDMGuiApp(ctk.CTk):
 
         self._sync_env_to_file()
         rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
+
+        # Check single-login enforcement
+        if getattr(self, "security", None):
+            can_proceed, msg = self.security.check_credential_lock(username)
+            if not can_proceed:
+                if not messagebox.askyesno("Single Login Enforcement", msg):
+                    self.status_var.set("Login dibatalkan: single login enforcement.")
+                    return
 
         self.btn_check_login.configure(state="disabled", text="⏳ Memeriksa...")
         self.login_status_var.set("⏳ Sedang memeriksa login ke server RDM...")
@@ -1947,6 +1983,9 @@ class RDMGuiApp(ctk.CTk):
                     )
                     self.login_status_label.configure(text_color=("#1f6e43", "#51cf66"))
                     self.status_var.set(f"Terhubung sebagai {name}.")
+                    # Create credential lock for single-login enforcement
+                    if getattr(self, "security", None):
+                        self.security.create_credential_lock(uname)
                     LoginSuccessDialog(
                         self,
                         name=name,
@@ -2021,6 +2060,12 @@ class RDMGuiApp(ctk.CTk):
         finally:
             self.after(100, self._poll_queue)
 
+    def _security_heartbeat(self):
+        """Periodic heartbeat to keep credential lock fresh."""
+        if getattr(self, "security", None):
+            self.security.update_heartbeat()
+        self.after(30000, self._security_heartbeat)  # Every 30 seconds
+
     def _on_close(self):
         self._apply_prevent_sleep(False)
         if self.is_running:
@@ -2030,6 +2075,10 @@ class RDMGuiApp(ctk.CTk):
                 self.pause_event.clear()
             if self.keep_open_stop_event and not self.keep_open_stop_event.is_set():
                 self.keep_open_stop_event.set()
+        # Release security locks
+        if getattr(self, "security", None):
+            self.security.release_credential_lock()
+            self.security.release_mutex()
         self.destroy()
 
 
