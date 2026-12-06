@@ -1278,13 +1278,23 @@ class RDMGuiApp(ctk.CTk):
         try:
             import urllib.request
             import json
+            from dotenv import dotenv_values
             
-            # Try to get latest release from GitHub API
-            # Using a generic approach - user needs to configure repo URL
-            repo_url = "https://api.github.com/repos/OWNER/REPO/releases/latest"
-            # TODO: Make this configurable or detect from git remote
+            # Get repo from .env (with fallback)
+            env_values = dotenv_values(ENV_FILE)
+            repo = env_values.get("GITHUB_REPO", "lutfifuadi/rdm-filler").strip()
+            if not repo:
+                repo = "lutfifuadi/rdm-filler"
             
-            req = urllib.request.Request(repo_url, headers={'User-Agent': 'RDM-Auto-Filler'})
+            repo_url = f"https://api.github.com/repos/{repo}/releases/latest"
+            
+            # Optional: GitHub token for higher rate limit (private repos)
+            headers = {'User-Agent': 'RDM-Auto-Filler'}
+            github_token = env_values.get("GITHUB_TOKEN", "").strip()
+            if github_token:
+                headers['Authorization'] = f'Bearer {github_token}'
+            
+            req = urllib.request.Request(repo_url, headers=headers)
             with urllib.request.urlopen(req, timeout=10) as response:
                 data = json.load(response)
                 latest_version = data.get('tag_name', '').lstrip('v')
