@@ -1,0 +1,25 @@
+{
+  "name": "nilai_sumatif",
+  "description": "Input Nilai Sumatif Multi-Kelas (TP/LM Saja)",
+  "mode": "guru_multi",
+  "nilai_mode": "sumatif",
+  "url": "http://127.0.0.1:8080/apps/guru/dashboard",
+  "container": ".c-body",
+  "fields": {
+    "kelas": {
+      "label": "Kelas",
+      "type": "text",
+      "required": true
+    },
+    "nisn": {
+      "label": "NISN",
+      "type": "text",
+      "required": true
+    }
+  },
+  "buttons": {
+    "submit": "button[type=\"submit\"]"
+  },
+  "success_indicators": [".swal2-success", ".alert-success", "text=Berhasil"],
+  "error_indicators": [".swal2-error", ".alert-danger", "text=Gagal"]
+}

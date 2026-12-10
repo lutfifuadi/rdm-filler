@@ -71,6 +71,7 @@ class LoginSuccessDialog(ctk.CTkToplevel):
         subjects: Optional[List[str]] = None,
         walas: Optional[str] = None,
         classes: Optional[List[Dict[str, str]]] = None,
+        instansi: Optional[Dict[str, str]] = None,
     ):
         super().__init__(parent)
         self.withdraw()
@@ -141,6 +142,15 @@ class LoginSuccessDialog(ctk.CTkToplevel):
             rows.append((f"Kelas ({len(classes)})", cls_text, False))
         if walas:
             rows.append(("Wali Kelas", walas, False))
+        if instansi and instansi.get("nama_sekolah"):
+            instansi_text = instansi["nama_sekolah"]
+            if instansi.get("npsn"):
+                instansi_text += f" (NPSN: {instansi['npsn']})"
+            if instansi.get("domain"):
+                instansi_text += f" [{instansi['domain']}]"
+            rows.append(("Instansi", instansi_text, False))
+        elif instansi and instansi.get("domain"):
+            rows.append(("Instansi", instansi["domain"], False))
 
         for idx, (label, value, is_mono) in enumerate(rows):
             top_pad = 12 if idx == 0 else 4
@@ -201,6 +211,224 @@ class LoginSuccessDialog(ctk.CTkToplevel):
             self.grab_release()
         except Exception:
             pass
+        self.destroy()
+
+
+class LoginPromptDialog(ctk.CTkToplevel):
+    """Startup modal dialog prompting the user to log in to RDM."""
+
+    def __init__(self, parent: "RDMGuiApp"):
+        super().__init__(parent)
+        self.parent_app = parent
+        self.withdraw()
+        self.title("Login Akun RDM")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=24, pady=20)
+
+        badge = ctk.CTkLabel(
+            container,
+            text="🔐",
+            width=48,
+            height=48,
+            corner_radius=24,
+            fg_color=("#1f6aa5", "#1f6aa5"),
+            text_color="white",
+            font=ctk.CTkFont(family=parent.font_title.cget("family"), size=22),
+        )
+        badge.pack(pady=(0, 10))
+
+        ctk.CTkLabel(
+            container,
+            text="Login Akun RDM",
+            font=parent.font_h1,
+        ).pack()
+
+        ctk.CTkLabel(
+            container,
+            text="Masuk menggunakan akun RDM Anda untuk memuat profil & mulai otomatisasi.",
+            font=parent.font_small,
+            text_color=("gray45", "gray65"),
+            wraplength=380,
+        ).pack(pady=(2, 14))
+
+        card = ctk.CTkFrame(
+            container,
+            corner_radius=10,
+            fg_color=("gray92", "gray17"),
+            border_width=1,
+            border_color=("gray82", "gray26"),
+        )
+        card.pack(fill="x", pady=(0, 12))
+        card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="Login URL",
+            font=parent.font_small,
+            text_color=("gray45", "gray65"),
+            anchor="w",
+            width=90,
+        ).grid(row=0, column=0, padx=(14, 8), pady=(14, 6), sticky="w")
+        self.url_entry = ctk.CTkEntry(
+            card,
+            textvariable=parent.env_login_url,
+            width=280,
+            height=34,
+            font=parent.font_mono,
+            placeholder_text="https://rdm.sekolah.sch.id/",
+        )
+        self.url_entry.grid(row=0, column=1, columnspan=2, padx=(0, 14), pady=(14, 6), sticky="ew")
+
+        ctk.CTkLabel(
+            card,
+            text="Username",
+            font=parent.font_small,
+            text_color=("gray45", "gray65"),
+            anchor="w",
+            width=90,
+        ).grid(row=1, column=0, padx=(14, 8), pady=6, sticky="w")
+        self.user_entry = ctk.CTkEntry(
+            card,
+            textvariable=parent.env_username,
+            width=280,
+            height=34,
+            font=parent.font_body,
+            placeholder_text="NUPTK / NIP / Username RDM",
+        )
+        self.user_entry.grid(row=1, column=1, columnspan=2, padx=(0, 14), pady=6, sticky="ew")
+
+        ctk.CTkLabel(
+            card,
+            text="Password",
+            font=parent.font_small,
+            text_color=("gray45", "gray65"),
+            anchor="w",
+            width=90,
+        ).grid(row=2, column=0, padx=(14, 8), pady=(6, 14), sticky="w")
+        self.pass_entry = ctk.CTkEntry(
+            card,
+            textvariable=parent.env_password,
+            width=200,
+            height=34,
+            font=parent.font_body,
+            show="*",
+            placeholder_text="Password RDM",
+        )
+        self.pass_entry.grid(row=2, column=1, padx=(0, 8), pady=(6, 14), sticky="ew")
+
+        self._show_pw_var = tk.BooleanVar(value=False)
+        ctk.CTkSwitch(
+            card,
+            text="Lihat",
+            width=60,
+            font=parent.font_small,
+            variable=self._show_pw_var,
+            command=self._toggle_pw,
+        ).grid(row=2, column=2, padx=(0, 14), pady=(6, 14), sticky="e")
+
+        self.status_var = tk.StringVar(value="")
+        self.status_label = ctk.CTkLabel(
+            container,
+            textvariable=self.status_var,
+            font=parent.font_small,
+            text_color=("gray45", "gray70"),
+            wraplength=390,
+            justify="left",
+        )
+        self.status_label.pack(fill="x", pady=(0, 6))
+
+        self.progress = ctk.CTkProgressBar(container, mode="indeterminate", height=6)
+        self.progress.set(0)
+        self.progress.pack(fill="x", pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(container, fg_color="transparent")
+        btn_row.pack(fill="x")
+        btn_row.grid_columnconfigure(0, weight=1)
+        btn_row.grid_columnconfigure(1, weight=2)
+
+        self.btn_skip = ctk.CTkButton(
+            btn_row,
+            text="Nanti Saja",
+            height=38,
+            corner_radius=8,
+            font=parent.font_body,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=self._close,
+        )
+        self.btn_skip.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+
+        self.btn_login = ctk.CTkButton(
+            btn_row,
+            text="🔐  Login & Masuk",
+            height=38,
+            corner_radius=8,
+            font=parent.font_body_bold,
+            fg_color=("#1f6e43", "#1e5631"),
+            hover_color=("#185836", "#164427"),
+            command=self._submit,
+        )
+        self.btn_login.grid(row=0, column=1, padx=(6, 0), sticky="ew")
+
+        self.bind("<Return>", lambda _e: self._submit())
+        self.bind("<Escape>", lambda _e: self._close())
+
+        self.update_idletasks()
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        req_w, req_h = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = max(0, px + (pw - req_w) // 2)
+        y = max(0, py + (ph - req_h) // 2)
+        self.geometry(f"+{x}+{y}")
+
+        self.deiconify()
+        self.lift()
+        self.grab_set()
+        if not parent.env_username.get().strip():
+            self.user_entry.focus_set()
+        elif not parent.env_password.get():
+            self.pass_entry.focus_set()
+        else:
+            self.btn_login.focus_set()
+
+    def _toggle_pw(self):
+        self.pass_entry.configure(show="" if self._show_pw_var.get() else "*")
+
+    def _submit(self):
+        if str(self.btn_login.cget("state")) == "disabled":
+            return
+        self.parent_app._sync_rdm_from_login()
+        if not self.parent_app._start_login_check():
+            return
+        self.btn_login.configure(state="disabled", text="⏳ Memeriksa...")
+        self.btn_skip.configure(state="disabled")
+        self.status_var.set("⏳ Sedang memeriksa login ke server RDM...")
+        self.status_label.configure(text_color=("gray35", "gray75"))
+        self.progress.start()
+
+    def on_login_success(self):
+        self.progress.stop()
+        self._close()
+
+    def on_login_error(self, message: str):
+        self.progress.stop()
+        self.progress.set(0)
+        self.btn_login.configure(state="normal", text="🔐  Login & Masuk")
+        self.btn_skip.configure(state="normal")
+        self.status_var.set(f"✗ {message}")
+        self.status_label.configure(text_color=("#b83b3b", "#ff6b6b"))
+
+    def _close(self):
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.parent_app._login_prompt_dialog = None
         self.destroy()
 
 
@@ -397,6 +625,239 @@ class ConfirmKirimDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class ModernDropdown(ctk.CTkFrame):
+    """Custom styled dropdown with a modern floating card popup list."""
+
+    def __init__(
+        self,
+        master,
+        variable: tk.StringVar,
+        values: Optional[List[str]] = None,
+        font=None,
+        dropdown_font=None,
+        command=None,
+        **kwargs,
+    ):
+        super().__init__(
+            master,
+            height=38,
+            corner_radius=5,
+            border_width=1,
+            border_color=("#cbd5e1", "#334155"),
+            fg_color=("#ffffff", "#1d222b"),
+            **kwargs,
+        )
+        self.grid_propagate(False)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+
+        self.variable = variable
+        self._values: List[str] = list(values or [])
+        self._font = font
+        self._dropdown_font = dropdown_font or font
+        self._command = command
+        self._popup: Optional[ctk.CTkToplevel] = None
+        self._outside_bind_id = None
+        self._esc_bind_id = None
+        self._cfg_bind_id = None
+
+        self._label = ctk.CTkLabel(
+            self,
+            textvariable=self.variable,
+            font=self._font,
+            text_color=("gray10", "gray95"),
+            anchor="w",
+        )
+        self._label.grid(row=0, column=0, padx=(12, 6), pady=4, sticky="ew")
+
+        self._arrow_box = ctk.CTkFrame(
+            self,
+            width=30,
+            height=28,
+            corner_radius=4,
+            fg_color=("#e2e8f0", "#2a3241"),
+        )
+        self._arrow_box.grid_propagate(False)
+        self._arrow_box.grid(row=0, column=1, padx=(0, 5), pady=4)
+        self._arrow_box.grid_columnconfigure(0, weight=1)
+        self._arrow_box.grid_rowconfigure(0, weight=1)
+
+        self._arrow_lbl = ctk.CTkLabel(
+            self._arrow_box,
+            text="▾",
+            font=self._font,
+            text_color=("gray25", "gray85"),
+        )
+        self._arrow_lbl.grid(row=0, column=0)
+
+        for widget in (self, self._label, self._arrow_box, self._arrow_lbl):
+            widget.configure(cursor="hand2")
+            widget.bind("<Button-1>", self._toggle_popup)
+            widget.bind("<Enter>", self._on_enter)
+            widget.bind("<Leave>", self._on_leave)
+
+    def _on_enter(self, _event=None):
+        self.configure(border_color=("#60a5fa", "#3b82f6"))
+        self._arrow_box.configure(fg_color=("#cbd5e1", "#384358"))
+
+    def _on_leave(self, _event=None):
+        if self._popup is None or not self._popup.winfo_exists():
+            self.configure(border_color=("#cbd5e1", "#334155"))
+        self._arrow_box.configure(fg_color=("#e2e8f0", "#2a3241"))
+
+    def configure(self, require_redraw=False, **kwargs):
+        if "values" in kwargs:
+            self._values = list(kwargs.pop("values") or [])
+        if "command" in kwargs:
+            self._command = kwargs.pop("command")
+        if kwargs:
+            super().configure(require_redraw=require_redraw, **kwargs)
+
+    def _toggle_popup(self, _event=None):
+        if self._popup is not None and self._popup.winfo_exists():
+            self._close_popup()
+        else:
+            self._open_popup()
+        return "break"
+
+    def _open_popup(self):
+        if not self._values:
+            return
+        self._close_popup()
+
+        root = self.winfo_toplevel()
+        self.update_idletasks()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 4
+        width = max(self.winfo_width(), 140)
+
+        popup = ctk.CTkToplevel(self)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        try:
+            popup.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        # Transparent outer background for crisp rounded card corners on Windows
+        trans_key = "#010101"
+        try:
+            popup.configure(fg_color=trans_key)
+            popup.wm_attributes("-transparentcolor", trans_key)
+        except Exception:
+            pass
+
+        card = ctk.CTkFrame(
+            popup,
+            corner_radius=5,
+            border_width=1,
+            border_color=("#94a3b8", "#3b475c"),
+            fg_color=("#ffffff", "#1a202c"),
+        )
+        card.pack(fill="both", expand=True)
+
+        use_scroll = len(self._values) > 7
+        if use_scroll:
+            container = ctk.CTkScrollableFrame(
+                card,
+                fg_color="transparent",
+                width=width - 16,
+                height=268,
+            )
+            container.pack(fill="both", expand=True, padx=6, pady=6)
+        else:
+            container = ctk.CTkFrame(card, fg_color="transparent")
+            container.pack(fill="both", expand=True, padx=6, pady=6)
+
+        current_val = self.variable.get()
+        for idx, item in enumerate(self._values):
+            is_selected = item == current_val
+            prefix = "✓  " if is_selected else "     "
+            btn = ctk.CTkButton(
+                container,
+                text=f"{prefix}{item}",
+                height=34,
+                corner_radius=4,
+                anchor="w",
+                font=self._font if is_selected else self._dropdown_font,
+                fg_color=("#eff6ff", "#24344d") if is_selected else "transparent",
+                hover_color=("#e0f2fe", "#2d405e") if is_selected else ("#f1f5f9", "#252e3f"),
+                text_color=("#1d4ed8", "#60a5fa") if is_selected else ("gray15", "gray90"),
+                command=lambda val=item: self._select_item(val),
+            )
+            btn.pack(fill="x", pady=(0 if idx == 0 else 2, 0))
+
+        popup.update_idletasks()
+        pop_h = popup.winfo_reqheight()
+        screen_h = self.winfo_screenheight()
+        if y + pop_h > screen_h - 40:
+            y = max(10, self.winfo_rooty() - pop_h - 4)
+
+        # Call tk.Toplevel.geometry directly to avoid CTk double-scaling on high-DPI Windows
+        tk.Toplevel.geometry(popup, f"{width}x{pop_h}+{x}+{y}")
+        popup.deiconify()
+        popup.lift()
+
+        self._popup = popup
+        self._arrow_lbl.configure(text="▴")
+        self.configure(border_color=("#3b82f6", "#3b82f6"))
+
+        popup.bind("<Escape>", lambda _e: self._close_popup())
+        self.after(50, lambda: self._bind_outside_close(root, popup))
+
+    def _bind_outside_close(self, root, popup):
+        if self._popup is not popup or not popup.winfo_exists():
+            return
+        self._outside_bind_id = root.bind("<Button-1>", self._on_root_click, add="+")
+        self._esc_bind_id = root.bind("<Escape>", lambda _e: self._close_popup(), add="+")
+        self._cfg_bind_id = root.bind("<Configure>", self._on_root_configure, add="+")
+
+    def _on_root_configure(self, event):
+        if event.widget == self.winfo_toplevel():
+            self._close_popup()
+
+    def _on_root_click(self, event):
+        if self._popup is None or not self._popup.winfo_exists():
+            return
+        w_str = str(event.widget)
+        if w_str.startswith(str(self)) or w_str.startswith(str(self._popup)):
+            return
+        self._close_popup()
+
+    def _select_item(self, value: str):
+        self.variable.set(value)
+        self._close_popup()
+        if self._command:
+            self._command(value)
+
+    def _close_popup(self):
+        try:
+            root = self.winfo_toplevel()
+            if self._outside_bind_id is not None:
+                root.unbind("<Button-1>", self._outside_bind_id)
+            if self._esc_bind_id is not None:
+                root.unbind("<Escape>", self._esc_bind_id)
+            if self._cfg_bind_id is not None:
+                root.unbind("<Configure>", self._cfg_bind_id)
+        except Exception:
+            pass
+        self._outside_bind_id = None
+        self._esc_bind_id = None
+        self._cfg_bind_id = None
+        if self._popup is not None:
+            try:
+                if self._popup.winfo_exists():
+                    self._popup.destroy()
+            except Exception:
+                pass
+            self._popup = None
+        try:
+            self._arrow_lbl.configure(text="▾")
+            self.configure(border_color=("#cbd5e1", "#334155"))
+        except Exception:
+            pass
+
+
 class RDMGuiApp(ctk.CTk):
     """Modern CustomTkinter GUI application for RDM Universal Form Filler."""
 
@@ -437,6 +898,15 @@ class RDMGuiApp(ctk.CTk):
         self.user_badge_var = tk.StringVar(value="👤 Akun: Belum Login")
         self.teacher_subjects_var = tk.StringVar(value="")
         self.walas_var = tk.StringVar(value="")
+        self.instansi_data: Optional[Dict[str, str]] = None  # Data instansi dari RDM (domain, nama_sekolah, npsn, status, jenjang, alamat)
+        # User profile data (populated after login)
+        self.profile_name: str = ""
+        self.profile_username: str = ""
+        self.profile_subjects: List[str] = []
+        self.profile_walas: Optional[str] = None
+        self.profile_classes: List[Dict[str, str]] = []
+        self._login_prompt_dialog: Optional[LoginPromptDialog] = None
+        self._silent_login_mode: bool = False
         self.timer_var = tk.StringVar(value="⏱ 00:00")
         self.run_started_at: Optional[float] = None
         self.timer_active = False
@@ -444,8 +914,11 @@ class RDMGuiApp(ctk.CTk):
         self._update_current_time()  # Initial update
 
         # Settings (.env) state
+        self._syncing_urls = False
         self.env_rdm_url = tk.StringVar()
         self.env_login_url = tk.StringVar()
+        self.env_rdm_url.trace_add("write", lambda *_: self._sync_login_from_rdm())
+        self.env_login_url.trace_add("write", lambda *_: self._sync_rdm_from_login())
         self.env_username = tk.StringVar()
         self.env_password = tk.StringVar()
         self.show_password_var = tk.BooleanVar(value=False)
@@ -459,6 +932,9 @@ class RDMGuiApp(ctk.CTk):
         self.bobot_preview_var = tk.StringVar(value="(70% / 30%)")
         self.bobot_sumatif_var.trace_add("write", lambda *_: self._update_bobot_preview())
         self.bobot_sas_var.trace_add("write", lambda *_: self._update_bobot_preview())
+        self.nilai_mode_var = tk.StringVar(value="Semua (Sumatif & SAS)")
+        self.delay_op_var = tk.StringVar(value="2.0")
+        self.delay_class_var = tk.StringVar(value="3.0")
 
         self._build_layout()
         self._apply_prevent_sleep(self.prevent_sleep_var.get())
@@ -469,6 +945,7 @@ class RDMGuiApp(ctk.CTk):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(100, self._poll_queue)
+        self.after(200, self._startup_auth_flow)
 
     def _init_fonts(self):
         """Select Windows 11 Fluent fonts with clean Windows 10 fallbacks."""
@@ -539,6 +1016,7 @@ class RDMGuiApp(ctk.CTk):
         self.nav_buttons: Dict[str, ctk.CTkButton] = {}
         nav_items = [
             ("run", "▶  Otomatisasi"),
+            ("profile", "👤  Profil"),
             ("settings", "⚙  Pengaturan Akun"),
             ("guide", "ℹ  Panduan Singkat"),
         ]
@@ -646,6 +1124,7 @@ class RDMGuiApp(ctk.CTk):
 
         self.pages: Dict[str, ctk.CTkFrame] = {}
         self._build_run_page()
+        self._build_profile_page()
         self._build_settings_page()
         self._build_guide_page()
 
@@ -685,6 +1164,7 @@ class RDMGuiApp(ctk.CTk):
     def _show_page(self, page_key: str):
         titles = {
             "run": "Otomatisasi Formulir",
+            "profile": "Profil Akun & Instansi",
             "settings": "Pengaturan Akun",
             "guide": "Panduan Singkat",
         }
@@ -778,21 +1258,22 @@ class RDMGuiApp(ctk.CTk):
         ctk.CTkLabel(card_src, text="Jenis Formulir", width=110, anchor="w", font=self.font_body).grid(
             row=1, column=0, padx=(16, 8), pady=6, sticky="w"
         )
-        self.form_menu = ctk.CTkOptionMenu(
+        self.form_menu = ModernDropdown(
             card_src,
             variable=self.selected_form_var,
             values=["Memuat..."],
-            font=self.font_body,
+            font=self.font_body_bold,
             dropdown_font=self.font_body,
             command=self._on_form_selected,
-            dynamic_resizing=False,
         )
         self.form_menu.grid(row=1, column=1, padx=(0, 8), pady=6, sticky="ew")
 
         ctk.CTkButton(
             card_src,
-            text="Muat Ulang",
-            width=110,
+            text="↻ Muat Ulang",
+            width=116,
+            height=38,
+            corner_radius=10,
             font=self.font_body,
             fg_color=("gray75", "gray28"),
             hover_color=("gray65", "gray36"),
@@ -838,7 +1319,18 @@ class RDMGuiApp(ctk.CTk):
             hover_color=("#175634", "#174225"),
             command=self._start_generate_template,
         )
-        self.btn_gen_template.pack(side="left")
+        self.btn_gen_template.pack(side="left", padx=(0, 6))
+
+        self.btn_auto_legger = ctk.CTkButton(
+            file_btn_box,
+            text="📊 Auto Legger",
+            width=124,
+            font=self.font_body_bold,
+            fg_color=("#1f4e78", "#1a3f63"),
+            hover_color=("#163a59", "#132f4a"),
+            command=self._start_download_legger,
+        )
+        self.btn_auto_legger.pack(side="left")
 
         # Card 2: Execution Options
         card_opt = ctk.CTkFrame(page, corner_radius=12)
@@ -888,14 +1380,15 @@ class RDMGuiApp(ctk.CTk):
         ctk.CTkLabel(card_opt, text="Browser:", font=self.font_body).grid(
             row=2, column=2, padx=(16, 8), pady=(8, 14), sticky="w"
         )
-        ctk.CTkOptionMenu(
+        self.browser_menu = ModernDropdown(
             card_opt,
             variable=self.browser_choice_var,
             values=["auto", "chrome", "msedge", "firefox", "chromium"],
-            font=self.font_body,
+            font=self.font_body_bold,
             dropdown_font=self.font_body,
-            width=120,
-        ).grid(row=2, column=3, padx=(0, 16), pady=(8, 10), sticky="w")
+            width=148,
+        )
+        self.browser_menu.grid(row=2, column=3, padx=(0, 16), pady=(8, 10), sticky="w")
 
         # Row 3: Optional Bobot Settings for Guru Multi-Kelas
         bobot_row = ctk.CTkFrame(card_opt, fg_color="transparent")
@@ -935,6 +1428,31 @@ class RDMGuiApp(ctk.CTk):
         )
         self.bobot_preview_label.pack(side="left")
         self._toggle_bobot_inputs()
+
+        # Row 4: Mode Nilai (Semua / Sumatif Saja / SAS Saja) for Guru Multi-Kelas
+        mode_row = ctk.CTkFrame(card_opt, fg_color="transparent")
+        mode_row.grid(row=4, column=0, columnspan=4, padx=16, pady=(0, 14), sticky="ew")
+
+        ctk.CTkLabel(mode_row, text="Bagian Nilai:", font=self.font_body).pack(side="left", padx=(0, 10))
+        self.nilai_mode_seg = ctk.CTkSegmentedButton(
+            mode_row,
+            values=["Semua (Sumatif & SAS)", "Sumatif Saja", "SAS / ASAS Saja"],
+            variable=self.nilai_mode_var,
+            font=self.font_small,
+        )
+        self.nilai_mode_seg.pack(side="left", padx=(0, 18))
+
+        ctk.CTkLabel(mode_row, text="Jeda Operasi (dtk):", font=self.font_small).pack(side="left", padx=(0, 4))
+        self.delay_op_entry = ctk.CTkEntry(
+            mode_row, textvariable=self.delay_op_var, width=50, font=self.font_body, justify="center"
+        )
+        self.delay_op_entry.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(mode_row, text="Jeda Kelas (dtk):", font=self.font_small).pack(side="left", padx=(0, 4))
+        self.delay_class_entry = ctk.CTkEntry(
+            mode_row, textvariable=self.delay_class_var, width=50, font=self.font_body, justify="center"
+        )
+        self.delay_class_entry.pack(side="left")
 
         # Action Buttons + Progressbar
         action_bar = ctk.CTkFrame(page, fg_color="transparent")
@@ -1217,6 +1735,234 @@ class RDMGuiApp(ctk.CTk):
         ).grid(row=1, column=0, padx=16, pady=(0, 12), sticky="w")
 
     # ------------------------------------------------------------------
+    # Page 3: Profile
+    # ------------------------------------------------------------------
+    def _build_profile_page(self):
+        page = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(1, weight=1)
+        self.pages["profile"] = page
+
+        # Header
+        header = ctk.CTkFrame(page, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        header.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="👤  Profil Akun & Instansi",
+            font=self.font_h1,
+        ).grid(row=0, column=0, padx=20, pady=(12, 4), sticky="w")
+
+        ctk.CTkLabel(
+            header,
+            text="Informasi akun RDM dan satuan kerja yang sedang digunakan.",
+            font=self.font_small,
+            text_color=("gray40", "gray65"),
+        ).grid(row=1, column=0, padx=20, pady=(0, 8), sticky="w")
+
+        # Refresh button
+        self.btn_refresh_profile = ctk.CTkButton(
+            header,
+            text="↻  Perbarui",
+            height=32,
+            width=100,
+            font=self.font_body,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=self._refresh_profile,
+        )
+        self.btn_refresh_profile.grid(row=0, column=1, rowspan=2, padx=20, pady=4, sticky="e")
+
+        # Content container (wraps tightly without empty bottom space)
+        content = ctk.CTkFrame(page, corner_radius=12, fg_color=("gray92", "gray17"))
+        content.grid(row=1, column=0, sticky="new", padx=20, pady=(0, 20))
+        content.grid_columnconfigure(0, weight=1, uniform="profile_cols")
+        content.grid_columnconfigure(1, weight=1, uniform="profile_cols")
+
+        self.profile_name_var = tk.StringVar(value="Belum login")
+        self.profile_username_var = tk.StringVar(value="-")
+        self.profile_mapel_var = tk.StringVar(value="-")
+        self.profile_walas_var = tk.StringVar(value="-")
+        self.profile_kelas_var = tk.StringVar(value="-")
+
+        self.instansi_nama_var = tk.StringVar(value="Belum terdeteksi")
+        self.instansi_domain_var = tk.StringVar(value="-")
+        self.instansi_npsn_var = tk.StringVar(value="-")
+        self.instansi_status_var = tk.StringVar(value="-")
+        self.instansi_jenjang_var = tk.StringVar(value="-")
+        self.instansi_alamat_var = tk.StringVar(value="-")
+
+        val_labels: List[ctk.CTkLabel] = []
+
+        def _create_info_card(col: int, title: str, fields: List[Tuple[str, tk.StringVar, bool]], padx: Tuple[int, int]):
+            card = ctk.CTkFrame(
+                content,
+                corner_radius=10,
+                fg_color=("gray96", "gray13"),
+                border_width=1,
+                border_color=("gray82", "gray26"),
+            )
+            card.grid(row=0, column=col, sticky="nsew", padx=padx, pady=(12, 10))
+            card.grid_columnconfigure(1, weight=1)
+
+            ctk.CTkLabel(
+                card,
+                text=title,
+                font=self.font_h2,
+            ).grid(row=0, column=0, columnspan=2, padx=16, pady=(14, 8), sticky="w")
+
+            ctk.CTkFrame(
+                card,
+                height=1,
+                fg_color=("gray84", "gray24"),
+            ).grid(row=1, column=0, columnspan=2, padx=16, pady=(0, 8), sticky="ew")
+
+            last_idx = len(fields) - 1
+            for idx, (label, var, is_mono) in enumerate(fields):
+                row_idx = idx + 2
+                pad_b = 14 if idx == last_idx else 6
+                ctk.CTkLabel(
+                    card,
+                    text=label,
+                    font=self.font_small,
+                    text_color=("gray45", "gray60"),
+                    anchor="w",
+                    width=105,
+                ).grid(row=row_idx, column=0, padx=(14, 8), pady=(5, pad_b), sticky="nw")
+                val_lbl = ctk.CTkLabel(
+                    card,
+                    textvariable=var,
+                    font=self.font_mono if is_mono else self.font_body_bold,
+                    anchor="w",
+                    justify="left",
+                    wraplength=250,
+                )
+                val_lbl.grid(row=row_idx, column=1, padx=(0, 14), pady=(5, pad_b), sticky="ew")
+                val_labels.append(val_lbl)
+
+        _wrap_job = [None]
+        _last_wrap = [250]
+
+        def _apply_profile_wrap():
+            _wrap_job[0] = None
+            try:
+                scale = self._get_window_scaling() or 1.0
+            except Exception:
+                scale = 1.0
+            win_w = self.winfo_width()
+            if win_w <= 200:
+                return
+            logical_w = win_w / scale
+            target_wrap = max(220, int((logical_w - 340) / 2 - 180))
+            if abs(target_wrap - _last_wrap[0]) >= 16:
+                _last_wrap[0] = target_wrap
+                for lbl in val_labels:
+                    if lbl.winfo_exists():
+                        lbl.configure(wraplength=target_wrap)
+
+        def _on_win_resize(event):
+            if event.widget is not self:
+                return
+            if _wrap_job[0] is not None:
+                try:
+                    self.after_cancel(_wrap_job[0])
+                except Exception:
+                    pass
+            _wrap_job[0] = self.after(150, _apply_profile_wrap)
+
+        self.bind("<Configure>", _on_win_resize, add="+")
+        self.after(250, _apply_profile_wrap)
+
+        # --- Column 1: Akun ---
+        _create_info_card(
+            col=0,
+            title="🔐  Akun RDM",
+            fields=[
+                ("Nama Lengkap", self.profile_name_var, False),
+                ("Username", self.profile_username_var, True),
+                ("Mata Pelajaran", self.profile_mapel_var, False),
+                ("Wali Kelas", self.profile_walas_var, False),
+                ("Kelas Mengajar", self.profile_kelas_var, False),
+            ],
+            padx=(12, 6),
+        )
+
+        # --- Column 2: Instansi ---
+        _create_info_card(
+            col=1,
+            title="🏫  Instansi / Satuan Kerja",
+            fields=[
+                ("Nama Sekolah", self.instansi_nama_var, False),
+                ("Domain", self.instansi_domain_var, True),
+                ("NPSN", self.instansi_npsn_var, True),
+                ("Status", self.instansi_status_var, False),
+                ("Jenjang", self.instansi_jenjang_var, False),
+                ("Alamat", self.instansi_alamat_var, False),
+            ],
+            padx=(6, 12),
+        )
+
+        # --- Section 3: Aksi (full width below) ---
+        card_aksi = ctk.CTkFrame(content, corner_radius=10, fg_color=("gray96", "gray13"), border_width=1, border_color=("gray82", "gray26"))
+        card_aksi.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 12))
+        card_aksi.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            card_aksi,
+            text="⚡  Aksi",
+            font=self.font_h2,
+        ).grid(row=0, column=0, padx=16, pady=(14, 10), sticky="w")
+
+        btn_row = ctk.CTkFrame(card_aksi, fg_color="transparent")
+        btn_row.grid(row=1, column=0, padx=16, pady=(0, 14), sticky="ew")
+        btn_row.grid_columnconfigure(0, weight=1)
+        btn_row.grid_columnconfigure(1, weight=1)
+        btn_row.grid_columnconfigure(2, weight=1)
+
+        self.btn_open_rdm = ctk.CTkButton(
+            btn_row,
+            text="🌐  Buka RDM",
+            height=38,
+            corner_radius=8,
+            font=self.font_body_bold,
+            fg_color=("#1f6aa5", "#1f6aa5"),
+            hover_color=("#1a5a8a", "#1a5a8a"),
+            command=self._open_rdm,
+        )
+        self.btn_open_rdm.grid(row=0, column=0, padx=(0, 6), sticky="ew")
+
+        self.btn_logout = ctk.CTkButton(
+            btn_row,
+            text="🚪  Logout / Ganti Akun",
+            height=38,
+            corner_radius=8,
+            font=self.font_body_bold,
+            fg_color=("#d97706", "#b45309"),
+            hover_color=("#b45309", "#92400e"),
+            text_color="white",
+            command=self._logout,
+        )
+        self.btn_logout.grid(row=0, column=1, padx=6, sticky="ew")
+
+        self.btn_clear_session = ctk.CTkButton(
+            btn_row,
+            text="🗑️  Hapus Session Browser",
+            height=38,
+            corner_radius=8,
+            font=self.font_body_bold,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=self._clear_browser_session,
+        )
+        self.btn_clear_session.grid(row=0, column=2, padx=(6, 0), sticky="ew")
+
+        # Initial load
+        self._update_profile_display()
+
+    # ------------------------------------------------------------------
     # Logic & Event Handlers
     # ------------------------------------------------------------------
     def _on_slow_mo_changed(self, value: float):
@@ -1226,6 +1972,55 @@ class RDMGuiApp(ctk.CTk):
 
     def _toggle_password_visibility(self):
         self.pass_entry.configure(show="" if self.show_password_var.get() else "*")
+
+    def _is_valid_http_base(self, url: str):
+        from urllib.parse import urlsplit
+
+        parts = urlsplit((url or "").strip())
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return None
+        if "." not in parts.netloc and ":" not in parts.netloc and parts.netloc.lower() != "localhost":
+            return None
+        return parts
+
+    def _sync_login_from_rdm(self):
+        if self._syncing_urls:
+            return
+        parts = self._is_valid_http_base(self.env_rdm_url.get())
+        if not parts:
+            return
+        from urllib.parse import urlsplit
+
+        base = f"{parts.scheme}://{parts.netloc}"
+        cur_login = self.env_login_url.get().strip()
+        cur_path = urlsplit(cur_login).path if cur_login else ""
+        login_path = cur_path if cur_path and cur_path != "/" else "/login"
+        new_login = f"{base}{login_path}"
+
+        self._syncing_urls = True
+        try:
+            if cur_login != new_login:
+                self.env_login_url.set(new_login)
+            if getattr(self, "forms_map", None):
+                self._on_form_selected()
+        finally:
+            self._syncing_urls = False
+
+    def _sync_rdm_from_login(self):
+        if self._syncing_urls:
+            return
+        parts = self._is_valid_http_base(self.env_login_url.get())
+        if not parts:
+            return
+        new_rdm = f"{parts.scheme}://{parts.netloc}"
+        self._syncing_urls = True
+        try:
+            if self.env_rdm_url.get().strip().rstrip("/") != new_rdm:
+                self.env_rdm_url.set(new_rdm)
+            if getattr(self, "forms_map", None):
+                self._on_form_selected()
+        finally:
+            self._syncing_urls = False
 
     def _load_env_settings(self):
         values = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
@@ -1249,6 +2044,9 @@ class RDMGuiApp(ctk.CTk):
         rdm_main.USERNAME = self.env_username.get().strip()
         rdm_main.PASSWORD = self.env_password.get()
 
+        if getattr(self, "forms_map", None):
+            self._on_form_selected()
+
         messagebox.showinfo("Tersimpan", "Pengaturan akun berhasil disimpan ke .env.")
 
     def _sync_env_to_file(self):
@@ -1263,26 +2061,57 @@ class RDMGuiApp(ctk.CTk):
         rdm_main.LOGIN_URL = self.env_login_url.get().strip()
         rdm_main.USERNAME = self.env_username.get().strip()
         rdm_main.PASSWORD = self.env_password.get()
+        if getattr(self, "forms_map", None):
+            self._on_form_selected()
 
-    def _start_login_check(self):
+    def _has_saved_credentials(self) -> bool:
+        """Return True if .env has non-placeholder RDM credentials."""
         login_url = self.env_login_url.get().strip()
         username = self.env_username.get().strip()
         password = self.env_password.get()
         if not login_url or not username or not password:
-            messagebox.showerror("Data Belum Lengkap", "Isi Login URL, Username, dan Password terlebih dahulu.")
+            return False
+        if "rdm.sekolah.sch.id" in login_url.lower():
+            return False
+        if username == "admin_rdm_anda" or password == "password_anda":
+            return False
+        return True
+
+    def _startup_auth_flow(self):
+        """Auto-login silently if credentials exist, otherwise prompt for login."""
+        if self._has_saved_credentials():
+            self._start_login_check(silent=True)
+        else:
+            self._open_login_prompt()
+
+    def _open_login_prompt(self):
+        """Show the login prompt modal if not already open."""
+        if self._login_prompt_dialog is not None and self._login_prompt_dialog.winfo_exists():
+            self._login_prompt_dialog.lift()
             return
+        self._login_prompt_dialog = LoginPromptDialog(self)
+
+    def _start_login_check(self, silent: bool = False) -> bool:
+        login_url = self.env_login_url.get().strip()
+        username = self.env_username.get().strip()
+        password = self.env_password.get()
+        if not login_url or not username or not password:
+            if not silent:
+                messagebox.showerror("Data Belum Lengkap", "Isi Login URL, Username, dan Password terlebih dahulu.")
+            return False
 
         self._sync_env_to_file()
         rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
 
-        # Check single-login enforcement
-        if getattr(self, "security", None):
+        # Check single-login enforcement (skip interactive prompt on silent startup)
+        if not silent and getattr(self, "security", None):
             can_proceed, msg = self.security.check_credential_lock(username)
             if not can_proceed:
                 if not messagebox.askyesno("Single Login Enforcement", msg):
                     self.status_var.set("Login dibatalkan: single login enforcement.")
-                    return
+                    return False
 
+        self._silent_login_mode = silent
         self.btn_check_login.configure(state="disabled", text="⏳ Memeriksa...")
         self.login_status_var.set("⏳ Sedang memeriksa login ke server RDM...")
         self.login_status_label.configure(text_color=("gray35", "gray75"))
@@ -1297,6 +2126,7 @@ class RDMGuiApp(ctk.CTk):
             args=(login_url, username, password),
             daemon=True,
         ).start()
+        return True
 
     def _start_update_check(self):
         """Start checking for application updates from GitHub."""
@@ -1371,11 +2201,13 @@ class RDMGuiApp(ctk.CTk):
                 subjects = res.get("subjects", [])
                 walas = res.get("walas")
                 classes = res.get("classes", [])
+                instansi = res.get("instansi", {})
             else:
                 name = str(res)
                 subjects = []
                 walas = None
                 classes = []
+                instansi = {}
             self.log_queue.put(
                 (
                     "login_ok",
@@ -1385,6 +2217,7 @@ class RDMGuiApp(ctk.CTk):
                         "subjects": subjects,
                         "walas": walas,
                         "classes": classes,
+                        "instansi": instansi,
                     },
                     None,
                 )
@@ -1416,7 +2249,7 @@ class RDMGuiApp(ctk.CTk):
                             data = json.load(fp)
                         key = f.stem
                         desc = data.get("description", key)
-                        display = f"{key} — {desc}"
+                        display = f"📋  {desc}  ({key})" if desc and desc != key else f"📋  {key}"
                         self.forms_map[key] = data
                         self.form_display_to_key[display] = key
                         display_items.append(display)
@@ -1436,14 +2269,36 @@ class RDMGuiApp(ctk.CTk):
             self.selected_form_var.set("(Tidak ada formulir)")
             self.form_info_var.set("Tidak ada file formulir (*.json) ditemukan di folder forms/.")
 
+    def _get_active_rdm_base_url(self) -> str:
+        """Return the active RDM base URL from RDM_URL or derived from LOGIN_URL."""
+        from urllib.parse import urlsplit
+
+        rdm_url = self.env_rdm_url.get().strip()
+        if rdm_url and "rdm.sekolah.sch.id" not in rdm_url.lower():
+            return rdm_url
+        login_url = self.env_login_url.get().strip()
+        if login_url and "rdm.sekolah.sch.id" not in login_url.lower():
+            parts = urlsplit(login_url)
+            if parts.scheme and parts.netloc:
+                return f"{parts.scheme}://{parts.netloc}"
+        return rdm_url or rdm_main.RDM_URL
+
     def _on_form_selected(self, _choice=None):
         key = self.form_display_to_key.get(self.selected_form_var.get())
         if not key or key not in self.forms_map:
             return
         data = self.forms_map[key]
-        url = data.get("url", "-")
+        url = rdm_main.resolve_form_url(data.get("url", "-"), self._get_active_rdm_base_url())
         field_count = len(data.get("fields", {}))
-        self.form_info_var.set(f"Target: {url}   •   Jumlah field: {field_count}")
+        self.form_info_var.set(f"🔗 Target: {url}   •   🧩 Jumlah field: {field_count}")
+
+        form_nilai_mode = (data.get("nilai_mode") or "").strip().lower()
+        if form_nilai_mode == "sumatif":
+            self.nilai_mode_var.set("Sumatif Saja")
+        elif form_nilai_mode == "sas":
+            self.nilai_mode_var.set("SAS / ASAS Saja")
+        elif key == "nilai_multi_kelas":
+            self.nilai_mode_var.set("Semua (Sumatif & SAS)")
 
         if not self.data_file_var.get().strip():
             for ext in (".xlsx", ".csv"):
@@ -1527,6 +2382,60 @@ class RDMGuiApp(ctk.CTk):
             self.log_queue.put(("template_ok", res, None))
         except Exception as exc:
             self.log_queue.put(("template_err", str(exc), None))
+
+    def _start_download_legger(self):
+        if self.is_running:
+            messagebox.showwarning("Sedang Berjalan", "Tunggu proses otomatisasi selesai terlebih dahulu.")
+            return
+
+        login_url = self.env_login_url.get().strip()
+        username = self.env_username.get().strip()
+        password = self.env_password.get().strip()
+        if not login_url or not username or not password:
+            messagebox.showerror(
+                "Akun Belum Diisi",
+                "Isi Login URL, Username, dan Password di menu 'Pengaturan Akun' terlebih dahulu.",
+            )
+            self._show_page("settings")
+            return
+
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        save_dir = filedialog.askdirectory(
+            title="Pilih Folder Simpan Legger Excel RDM",
+            initialdir=str(DATA_DIR),
+        )
+        if not save_dir:
+            return
+
+        rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
+        self.btn_auto_legger.configure(state="disabled", text="⏳ Mengunduh...")
+        self.progress.start()
+        self.status_var.set("Login ke RDM dan mengunduh Legger Excel...")
+        self._append_log(f"[INFO] Mengunduh Legger Excel dari RDM untuk akun {username}...")
+
+        threading.Thread(
+            target=self._download_legger_worker,
+            args=(login_url, username, password, Path(save_dir)),
+            daemon=True,
+        ).start()
+
+    def _download_legger_worker(self, login_url: str, username: str, password: str, output_dir: Path):
+        def _on_prog(idx: int, total: int, msg: str):
+            self.log_queue.put(("legger_progress", msg, None))
+
+        try:
+            res = asyncio.run(
+                rdm_main.download_legger_from_rdm(
+                    login_url=login_url,
+                    username=username,
+                    password=password,
+                    output_dir=output_dir,
+                    on_progress=_on_prog,
+                )
+            )
+            self.log_queue.put(("legger_ok", res, None))
+        except Exception as exc:
+            self.log_queue.put(("legger_err", str(exc), None))
 
     def _clear_log(self):
         self.log_text.configure(state="normal")
@@ -1667,11 +2576,32 @@ class RDMGuiApp(ctk.CTk):
         rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
         keep_open = self.keep_open_var.get()
 
+        mode_display = self.nilai_mode_var.get().strip()
+        nilai_mode = (
+            "sumatif"
+            if "Sumatif Saja" in mode_display
+            else "sas"
+            if "SAS / ASAS Saja" in mode_display
+            else "all"
+        )
+        try:
+            delay_op = max(0.0, float((self.delay_op_var.get() or "2.0").replace(",", ".").strip()))
+            delay_class = max(0.0, float((self.delay_class_var.get() or "3.0").replace(",", ".").strip()))
+        except ValueError:
+            messagebox.showerror(
+                "Pengaturan Jeda Tidak Valid",
+                "Jeda Operasi dan Jeda Kelas harus berupa angka (contoh: 0.5, 1, 2, 3).",
+            )
+            return
+
         bobot_cfg = {
             "enabled": bool(self.set_bobot_var.get()),
             "jam": self.bobot_jam_var.get().strip(),
             "sumatif": self.bobot_sumatif_var.get().strip(),
             "sas": self.bobot_sas_var.get().strip(),
+            "nilai_mode": nilai_mode,
+            "delay_op": delay_op,
+            "delay_class": delay_class,
         }
         if bobot_cfg["enabled"]:
             try:
@@ -1779,10 +2709,13 @@ class RDMGuiApp(ctk.CTk):
                 if isinstance(filler, rdm_main.RDMGuruMultiFiller):
                     await filler.run(
                         keep_open=keep_open,
+                        delay=float(bobot_cfg.get("delay_op", 2.0)),
+                        delay_class=float(bobot_cfg.get("delay_class", 3.0)),
                         set_bobot=bool(bobot_cfg.get("enabled", False)),
                         jam_perminggu=bobot_cfg.get("jam", "2"),
                         bobot_sumatif=bobot_cfg.get("sumatif", "7"),
                         bobot_sas=bobot_cfg.get("sas", "3"),
+                        nilai_mode=bobot_cfg.get("nilai_mode", "all"),
                     )
                 else:
                     await filler.run(keep_open=keep_open)
@@ -1874,6 +2807,7 @@ class RDMGuiApp(ctk.CTk):
         uname: str,
         subjects: Optional[List[str]] = None,
         walas: Optional[str] = None,
+        instansi: Optional[Dict[str, str]] = None,
     ):
         label = f"👤 {name}" if name == uname or not uname else f"👤 {name} ({uname})"
         self.user_badge_var.set(label)
@@ -1897,6 +2831,122 @@ class RDMGuiApp(ctk.CTk):
             self.walas_var.set("")
             self.walas_badge.pack_forget()
 
+        # Store instansi data for UI/UX team to render
+        # TODO (UI/UX Team): Design & render Instansi Badge in top header
+        # Suggested fields: instansi.get('nama_sekolah'), instansi.get('npsn'),
+        # instansi.get('domain'), instansi.get('status'), instansi.get('jenjang'),
+        # instansi.get('alamat')
+        self.instansi_data = instansi or {}
+
+    # ------------------------------------------------------------------
+    # Profile Page Helpers
+    # ------------------------------------------------------------------
+    def _update_profile_display(self):
+        """Update profile page fields with stored data."""
+        # Akun
+        self.profile_name_var.set(self.profile_name or "Belum login")
+        self.profile_username_var.set(self.profile_username or "-")
+        if self.profile_subjects:
+            self.profile_mapel_var.set(", ".join(self.profile_subjects))
+        else:
+            self.profile_mapel_var.set("-")
+        self.profile_walas_var.set(self.profile_walas or "-")
+        if self.profile_classes:
+            kelas_list = [c.get("kelas", "") for c in self.profile_classes if c.get("kelas")]
+            if kelas_list:
+                # Group by mapel if multiple
+                grouped: Dict[str, List[str]] = {}
+                for c in self.profile_classes:
+                    k = c.get("kelas", "").strip()
+                    m = c.get("mapel", "").strip()
+                    if k:
+                        grouped.setdefault(m or "Umum", []).append(k)
+                if len(grouped) > 1:
+                    text = "; ".join(f"{m}: {', '.join(ks)}" for m, ks in grouped.items())
+                else:
+                    text = ", ".join(kelas_list)
+                self.profile_kelas_var.set(text)
+            else:
+                self.profile_kelas_var.set("-")
+        else:
+            self.profile_kelas_var.set("-")
+
+        # Instansi
+        inst = self.instansi_data or {}
+        self.instansi_nama_var.set(inst.get("nama_sekolah") or "Belum terdeteksi")
+        self.instansi_domain_var.set(inst.get("domain") or "-")
+        self.instansi_npsn_var.set(inst.get("npsn") or "-")
+        self.instansi_status_var.set(inst.get("status") or "-")
+        self.instansi_jenjang_var.set(inst.get("jenjang") or "-")
+        self.instansi_alamat_var.set(inst.get("alamat") or "-")
+
+    def _refresh_profile(self):
+        """Re-run login check to refresh profile data."""
+        if self.is_running:
+            messagebox.showwarning("Sedang Berjalan", "Tunggu proses otomatisasi selesai terlebih dahulu.")
+            return
+        self._start_login_check()
+
+    def _open_rdm(self):
+        """Open RDM URL in default browser."""
+        url = self.env_rdm_url.get().strip() or rdm_main.RDM_URL
+        if url:
+            import webbrowser
+            webbrowser.open(url)
+            self.status_var.set(f"Membuka {url} di browser...")
+        else:
+            messagebox.showwarning("URL Tidak Ada", "RDM URL belum diatur di Pengaturan Akun.")
+
+    def _logout(self):
+        """Clear credential lock and reset profile (switch account)."""
+        if messagebox.askyesno("Logout / Ganti Akun",
+            "Ini akan menghapus session login saat ini.\n\n"
+            "Anda perlu login ulang di menu 'Pengaturan Akun' atau klik 'Perbarui' di halaman ini.\n\n"
+            "Lanjutkan?"):
+            # Release security locks
+            if getattr(self, "security", None):
+                self.security.force_release_lock()
+                self.security.release_mutex()
+            # Reset profile data
+            self.profile_name = ""
+            self.profile_username = ""
+            self.profile_subjects = []
+            self.profile_walas = None
+            self.profile_classes = []
+            self.instansi_data = {}
+            # Reset UI badges
+            self.user_badge_var.set("👤 Akun: Belum Login")
+            self.user_badge.configure(fg_color=("gray82", "gray22"), text_color=("gray25", "gray80"))
+            self.teacher_subjects_var.set("")
+            self.subjects_badge.pack_forget()
+            self.walas_var.set("")
+            self.walas_badge.pack_forget()
+            self._update_profile_display()
+            self.status_var.set("Logout berhasil. Silakan login ulang.")
+            self._append_log("[INFO] User logout, credential lock dihapus.")
+            self._open_login_prompt()
+
+    def _clear_browser_session(self):
+        """Delete persistent browser profile folder."""
+        profile_dir = Path(rdm_main.PROFILE_DIR)
+        if profile_dir.exists():
+            if messagebox.askyesno("Hapus Session Browser",
+                f"Ini akan menghapus folder profil browser:\n{profile_dir}\n\n"
+                "Semua session login tersimpan (cookies, localStorage) akan hilang.\n"
+                "RDM akan meminta login ulang saat dibuka.\n\n"
+                "Lanjutkan?"):
+                import shutil
+                try:
+                    shutil.rmtree(profile_dir)
+                    self._append_log(f"[INFO] Browser profile dihapus: {profile_dir}", "SUCCESS")
+                    self.status_var.set("Browser session dihapus.")
+                    messagebox.showinfo("Berhasil", "Session browser telah dihapus.")
+                except Exception as exc:
+                    self._append_log(f"[ERROR] Gagal hapus browser profile: {exc}", "ERROR")
+                    messagebox.showerror("Gagal", f"Gagal menghapus session:\n{exc}")
+        else:
+            messagebox.showinfo("Tidak Ada Session", "Folder profil browser tidak ditemukan.")
+
     def _poll_queue(self):
         if self.timer_active and self.run_started_at is not None:
             self.timer_var.set(f"⏱ {self._format_mmss(time.perf_counter() - self.run_started_at)}")
@@ -1911,7 +2961,15 @@ class RDMGuiApp(ctk.CTk):
                     uname = payload.get("username", "")
                     subjects = payload.get("subjects", [])
                     walas = payload.get("walas")
-                    self._update_user_badges(name, uname, subjects, walas)
+                    classes = payload.get("classes", self.profile_classes)
+                    instansi = payload.get("instansi")
+                    self._update_user_badges(name, uname, subjects, walas, instansi)
+                    self.profile_name = name
+                    self.profile_username = uname
+                    self.profile_subjects = subjects
+                    self.profile_walas = walas
+                    self.profile_classes = classes
+                    self._update_profile_display()
                 elif kind == "confirm_kirim":
                     classes_list = payload.get("classes", [])
                     ans = False
@@ -1964,6 +3022,42 @@ class RDMGuiApp(ctk.CTk):
                     self._append_log(f"[ERROR] Gagal membuat template RDM: {payload}", "ERROR")
                     self.status_var.set("Gagal membuat template RDM.")
                     messagebox.showerror("Gagal Membuat Template", str(payload))
+                elif kind == "legger_progress":
+                    self.status_var.set(payload)
+                    self._append_log(f"[INFO] {payload}")
+                elif kind == "legger_ok":
+                    self.progress.stop()
+                    self.progress.set(1)
+                    self.btn_auto_legger.configure(state="normal", text="📊 Auto Legger")
+                    files = payload.get("files", [])
+                    cnt = payload.get("count", len(files))
+                    out_dir = payload.get("output_dir", "")
+                    for fp in files:
+                        self._append_log(f"  ✓ Tersimpan: {fp}", "SUCCESS")
+                    self._append_log(
+                        f"[SUCCESS] Auto Legger selesai ({cnt} file) di: {out_dir}",
+                        "SUCCESS",
+                    )
+                    self.status_var.set(f"Auto Legger selesai: {cnt} file tersimpan.")
+                    open_target = files[0] if cnt == 1 and files else out_dir
+                    open_now = messagebox.askyesno(
+                        "Auto Legger Berhasil",
+                        f"Berhasil mengunduh {cnt} file Legger Excel dari RDM!\n\n"
+                        f"• Lokasi: {open_target}\n\n"
+                        "Buka file/folder sekarang?",
+                    )
+                    if open_now and open_target:
+                        try:
+                            os.startfile(open_target)
+                        except Exception:
+                            pass
+                elif kind == "legger_err":
+                    self.progress.stop()
+                    self.progress.set(0)
+                    self.btn_auto_legger.configure(state="normal", text="📊 Auto Legger")
+                    self._append_log(f"[ERROR] Gagal Auto Legger: {payload}", "ERROR")
+                    self.status_var.set("Gagal mengunduh Legger RDM.")
+                    messagebox.showerror("Gagal Auto Legger", str(payload))
                 elif kind == "login_ok":
                     self.login_progress.stop()
                     self.login_progress.set(1)
@@ -1973,27 +3067,42 @@ class RDMGuiApp(ctk.CTk):
                     subjects = payload.get("subjects", [])
                     walas = payload.get("walas")
                     classes = payload.get("classes", [])
-                    self._update_user_badges(name, uname, subjects, walas)
+                    instansi = payload.get("instansi", {})
+                    self._update_user_badges(name, uname, subjects, walas, instansi)
+                    # Store profile data for Profile page
+                    self.profile_name = name
+                    self.profile_username = uname
+                    self.profile_subjects = subjects
+                    self.profile_walas = walas
+                    self.profile_classes = classes
+                    self._update_profile_display()
                     mapel_info = f" | Mapel: {', '.join(subjects)}" if subjects else ""
                     kelas_names = [c.get("kelas", "") for c in classes if c.get("kelas")]
                     kelas_info = f" | {len(kelas_names)} Kelas Mengajar" if kelas_names else ""
                     walas_info = f" | Wali Kelas: {walas}" if walas else ""
+                    instansi_info = f" | {instansi.get('nama_sekolah', instansi.get('domain', ''))}" if instansi else ""
                     self.login_status_var.set(
-                        f"✓ Login berhasil! Terhubung sebagai {name} ({uname}){mapel_info}{kelas_info}{walas_info}."
+                        f"✓ Login berhasil! Terhubung sebagai {name} ({uname}){instansi_info}{mapel_info}{kelas_info}{walas_info}."
                     )
                     self.login_status_label.configure(text_color=("#1f6e43", "#51cf66"))
                     self.status_var.set(f"Terhubung sebagai {name}.")
                     # Create credential lock for single-login enforcement
                     if getattr(self, "security", None):
                         self.security.create_credential_lock(uname)
-                    LoginSuccessDialog(
-                        self,
-                        name=name,
-                        username=uname,
-                        subjects=subjects,
-                        walas=walas,
-                        classes=classes,
-                    )
+                    is_silent = self._silent_login_mode
+                    self._silent_login_mode = False
+                    if self._login_prompt_dialog is not None and self._login_prompt_dialog.winfo_exists():
+                        self._login_prompt_dialog.on_login_success()
+                    if not is_silent:
+                        LoginSuccessDialog(
+                            self,
+                            name=name,
+                            username=uname,
+                            subjects=subjects,
+                            walas=walas,
+                            classes=classes,
+                            instansi=instansi,
+                        )
                 elif kind == "login_err":
                     self.login_progress.stop()
                     self.login_progress.set(0)
@@ -2007,7 +3116,16 @@ class RDMGuiApp(ctk.CTk):
                     self.login_status_var.set(f"✗ Gagal login: {payload}")
                     self.login_status_label.configure(text_color=("#b83b3b", "#ff6b6b"))
                     self.status_var.set("Login gagal.")
-                    messagebox.showerror("Login Gagal", str(payload))
+                    is_silent = self._silent_login_mode
+                    self._silent_login_mode = False
+                    if self._login_prompt_dialog is not None and self._login_prompt_dialog.winfo_exists():
+                        self._login_prompt_dialog.on_login_error(str(payload))
+                    elif is_silent:
+                        self._open_login_prompt()
+                        if self._login_prompt_dialog is not None and self._login_prompt_dialog.winfo_exists():
+                            self._login_prompt_dialog.on_login_error(str(payload))
+                    else:
+                        messagebox.showerror("Login Gagal", str(payload))
                 elif kind == "browser_kept_open":
                     self.timer_active = False
                     if isinstance(payload, (int, float)):

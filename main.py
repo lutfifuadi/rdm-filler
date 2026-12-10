@@ -54,6 +54,28 @@ SEL_USER = os.getenv('SEL_USER', 'input[name="username"]')
 SEL_PASS = os.getenv('SEL_PASS', 'input[name="password"]')
 SEL_LOGIN_BTN = os.getenv('SEL_LOGIN_BTN', 'button[type="submit"]')
 SEL_DASHBOARD = os.getenv('SEL_DASHBOARD', '.dashboard, #sidebar, .navbar')
+# RDM login page year/semester selectors (for versions that require them)
+SEL_TAHUN_AJARAN = os.getenv('SEL_TAHUN_AJARAN', 'select[name="tahunajaran"]')
+SEL_SEMESTER = os.getenv('SEL_SEMESTER', 'select[name="semester"]')
+# Dashboard URL after login (some RDM versions redirect to /apps/guru/dashboard)
+DASHBOARD_URL = os.getenv('DASHBOARD_URL', '').strip()
+
+
+def resolve_form_url(raw_url: str, base_url: str = "") -> str:
+    """Resolve a form URL against the active RDM base URL, preserving path/query/fragment."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw = (raw_url or "").strip()
+    if not raw or raw == "-":
+        return raw
+    target_base = (base_url or RDM_URL or "").strip().rstrip("/")
+    if not target_base:
+        return raw
+    base_parts = urlsplit(target_base)
+    raw_parts = urlsplit(raw)
+    if not base_parts.scheme or not base_parts.netloc or not raw_parts.scheme:
+        return raw
+    return urlunsplit((base_parts.scheme, base_parts.netloc, raw_parts.path, raw_parts.query, raw_parts.fragment))
 
 
 class FormDefinition:
@@ -63,6 +85,7 @@ class FormDefinition:
         self.name = data["name"]
         self.description = data["description"]
         self.mode = data.get("mode", "standard")
+        self.nilai_mode = data.get("nilai_mode", "")
         self.url = data["url"]
         self.container = data["container"]
         self.fields = data["fields"]
@@ -513,7 +536,8 @@ class RDMFormFiller:
     async def login(self):
         # Cek apakah sudah login (untuk persistent profile)
         try:
-            await self.page.goto(RDM_URL, wait_until="domcontentloaded", timeout=10000)
+            target_dashboard = DASHBOARD_URL if DASHBOARD_URL else RDM_URL
+            await self.page.goto(target_dashboard, wait_until="domcontentloaded", timeout=10000)
             # Cek apakah sudah di dashboard (sudah login)
             dash_loc = self.page.locator(SEL_DASHBOARD)
             if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
@@ -527,10 +551,63 @@ class RDMFormFiller:
         await self.page.goto(LOGIN_URL, wait_until="networkidle")
         await self.page.fill(SEL_USER, USERNAME)
         await self.page.fill(SEL_PASS, PASSWORD)
+        
+        # Handle optional tahun ajaran & semester selectors (some RDM versions)
+        try:
+            tahun_loc = self.page.locator(SEL_TAHUN_AJARAN)
+            if await tahun_loc.count() > 0 and await tahun_loc.first.is_visible():
+                # Select first valid option (skip placeholder)
+                options = await tahun_loc.locator('option').all()
+                if len(options) > 1:
+                    await tahun_loc.first.select_option(index=1)
+                    print(f"[INFO] Selected tahun ajaran: index 1")
+        except Exception as e:
+            print(f"[DEBUG] Tahun ajaran selection skipped: {e}")
+        
+        try:
+            semester_loc = self.page.locator(SEL_SEMESTER)
+            if await semester_loc.count() > 0 and await semester_loc.first.is_visible():
+                options = await semester_loc.locator('option').all()
+                if len(options) > 1:
+                    await semester_loc.first.select_option(index=1)
+                    print(f"[INFO] Selected semester: index 1")
+        except Exception as e:
+            print(f"[DEBUG] Semester selection skipped: {e}")
+        
+        self._login_school_hint = await _extract_school_hint_from_login(self.page)
         await self.page.click(SEL_LOGIN_BTN)
-        await self.page.wait_for_selector(SEL_DASHBOARD, state="visible")
+        
+        # Wait for login response
+        await self.page.wait_for_load_state("networkidle", timeout=TIMEOUT)
+        
+        # Check if dashboard is already visible at current URL
+        dash_loc = self.page.locator(SEL_DASHBOARD)
+        dashboard_ready = await dash_loc.count() > 0 and await dash_loc.first.is_visible()
+        
+        # Navigate to dashboard URL if configured and not already there
+        target_dashboard = DASHBOARD_URL if DASHBOARD_URL else RDM_URL
+        if target_dashboard and target_dashboard != LOGIN_URL and not dashboard_ready:
+            print(f"[INFO] Navigating to dashboard: {target_dashboard}")
+            await self.page.goto(target_dashboard, wait_until="domcontentloaded", timeout=TIMEOUT)
+            await self.page.wait_for_selector(SEL_DASHBOARD, state="visible", timeout=TIMEOUT)
+        elif not dashboard_ready:
+            # Wait for dashboard at current URL
+            await self.page.wait_for_selector(SEL_DASHBOARD, state="visible", timeout=TIMEOUT)
+        
         print("[SUCCESS] Login successful!")
+        # Wait for sidebar to load (RDM sidebar loads async)
+        try:
+            await self.page.wait_for_selector('.c-sidebar a[href*="/apps/guru/kelas/"]', state="visible", timeout=15000)
+            print("[INFO] Sidebar loaded")
+        except Exception:
+            print("[WARNING] Sidebar load timeout, continuing anyway")
         await self._extract_user_info()
+
+    async def _extract_instansi_info(self) -> Dict[str, str]:
+        """Extract institution/school info from RDM and enrich from Kemendikdasmen."""
+        return await extract_instansi_info(
+            self.page, getattr(self, "_login_school_hint", "")
+        )
 
     async def _extract_user_info(self):
         """Read logged-in teacher name from RDM header navbar."""
@@ -552,7 +629,14 @@ class RDMFormFiller:
         except Exception:
             self.walas_class = None
 
-        # Notify GUI about teacher name, subjects & walas status
+        # Extract institution info
+        instansi = await self._extract_instansi_info()
+        if instansi.get("nama_sekolah"):
+            print(f"[INFO] Instansi: {instansi['nama_sekolah']} ({instansi['domain']})")
+        if instansi.get("npsn"):
+            print(f"[INFO] NPSN: {instansi['npsn']}")
+
+        # Notify GUI about teacher name, subjects, walas status & instansi
         if self.on_user_info:
             try:
                 self.on_user_info(
@@ -560,6 +644,7 @@ class RDMFormFiller:
                     USERNAME,
                     subjects=self.teacher_subjects,
                     walas=self.walas_class,
+                    instansi=instansi,
                 )
             except Exception as e:
                 print(f"[WARNING] Callback user_info error: {e}")
@@ -633,8 +718,9 @@ class RDMFormFiller:
     
     async def fill_form(self, row: Dict[str, Any]):
         """Fill the form with data from a row"""
-        print(f"[INFO] Navigating to form: {self.form_def.url}")
-        await self.page.goto(self.form_def.url, wait_until="networkidle")
+        target_url = resolve_form_url(self.form_def.url, RDM_URL)
+        print(f"[INFO] Navigating to form: {target_url}")
+        await self.page.goto(target_url, wait_until="networkidle")
         
         # Wait for form container
         await self.page.wait_for_selector(self.form_def.container, state="visible")
@@ -725,7 +811,7 @@ class RDMFormFiller:
         self.keep_open = keep_open
         print(f"🚀 RDM Universal Form Filler - {self.form_def.description}")
         print(f"   Form: {self.form_def.name}")
-        print(f"   Target: {self.form_def.url}")
+        print(f"   Target: {resolve_form_url(self.form_def.url, RDM_URL)}")
         print(f"   Records: {len(self.data)}")
         print(f"   Headless: {HEADLESS}")
         print(f"   Keep browser open: {keep_open}")
@@ -1079,6 +1165,193 @@ async def fetch_teacher_classes(page) -> List[Dict[str, str]]:
     return results
 
 
+async def _extract_school_hint_from_login(page) -> str:
+    """Extract institution name displayed on the RDM login page before submitting."""
+    try:
+        hint = await page.evaluate(
+            """() => {
+                const h4 = document.querySelector('h4');
+                if (h4 && h4.innerText && h4.innerText.trim().length > 2) {
+                    return h4.innerText.trim();
+                }
+                const meta = document.querySelector('meta[name="author"]');
+                if (meta) {
+                    const c = (meta.getAttribute('content') || '').trim();
+                    if (c && !/kementerian agama|rapor digital|rdm/i.test(c)) {
+                        return c;
+                    }
+                }
+                return '';
+            }"""
+        )
+        return (hint or "").strip()
+    except Exception:
+        return ""
+
+
+def _lookup_satpen_kemendikdasmen(school_name: str, jenjang_hint: str = "") -> Dict[str, str]:
+    """Look up NPSN, status, jenjang, and alamat from Kemendikdasmen referensi."""
+    import html as html_lib
+    import urllib.parse
+    import urllib.request
+
+    query = re.sub(r"\s+", " ", (school_name or "").strip())
+    if len(query) < 5:
+        return {}
+
+    url = f"https://referensi.data.kemendikdasmen.go.id/satpen/cari?q={urllib.parse.quote(query)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        page_html = resp.read().decode("utf-8", "ignore")
+
+    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", page_html, re.S)
+    if len(rows) <= 1:
+        return {}
+
+    def _clean(fragment: str) -> str:
+        return re.sub(r"\s+", " ", html_lib.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
+
+    norm_query = re.sub(r"[^A-Z0-9]", "", query.upper())
+    norm_jenjang = (jenjang_hint or "").strip().upper()
+    best: Optional[Dict[str, str]] = None
+    best_score = -1
+
+    for row in rows[1:]:
+        tds = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
+        if len(tds) < 6:
+            continue
+        npsn = _clean(tds[1])
+        nama = _clean(tds[2])
+        bentuk = _clean(tds[3])
+        status_raw = _clean(tds[4])
+        regions = [_clean(m) for m in re.findall(r'<div[^>]*class="search-region"[^>]*>(.*?)</div>', tds[5], re.S)]
+        regions = [r for r in regions if r]
+        if len(regions) >= 2:
+            wilayah = regions[0].replace(" · ", ", ")
+            alamat = f"{regions[-1]}, {wilayah}"
+        elif regions:
+            alamat = regions[0].replace(" · ", ", ")
+        else:
+            alamat = _clean(tds[5])
+
+        norm_nama = re.sub(r"[^A-Z0-9]", "", nama.upper())
+        score = 0
+        if norm_nama == norm_query:
+            score += 100
+        elif norm_query in norm_nama or norm_nama in norm_query:
+            score += 50
+        if norm_jenjang and bentuk.upper() == norm_jenjang:
+            score += 30
+
+        if score > best_score:
+            best_score = score
+            status_fmt = "Negeri" if status_raw.upper() == "NEGERI" else ("Swasta" if status_raw.upper() == "SWASTA" else status_raw.title())
+            best = {
+                "nama_sekolah": nama,
+                "npsn": npsn,
+                "jenjang": bentuk,
+                "status": status_fmt,
+                "alamat": alamat,
+            }
+            if score >= 130:
+                break
+
+    return best or {}
+
+
+async def extract_instansi_info(page, school_hint: str = "") -> Dict[str, str]:
+    """Extract institution info from RDM DOM/JS and enrich missing fields."""
+    info = {
+        "domain": "",
+        "nama_sekolah": "",
+        "npsn": "",
+        "status": "",
+        "jenjang": "",
+        "alamat": "",
+    }
+
+    try:
+        from urllib.parse import urlparse
+        info["domain"] = urlparse(page.url).netloc
+    except Exception:
+        pass
+
+    selectors = [
+        ("nama_sekolah", "span.c-header-brand-text"),
+        ("nama_sekolah", ".c-header-navbar .brand-text"),
+        ("nama_sekolah", "a.navbar-brand"),
+        ("nama_sekolah", ".sidebar-brand .brand-text"),
+        ("nama_sekolah", ".c-header .school-name"),
+        ("nama_sekolah", "[data-school-name]"),
+        ("npsn", ".c-footer .npsn, .footer .npsn, [data-npsn]"),
+        ("status", ".c-footer .status, .footer .status, [data-status]"),
+        ("jenjang", ".c-footer .jenjang, .footer .jenjang, [data-jenjang]"),
+        ("alamat", ".c-footer .alamat, .footer .alamat, [data-alamat]"),
+    ]
+    for field, selector in selectors:
+        if info[field]:
+            continue
+        try:
+            loc = page.locator(selector)
+            if await loc.count() > 0 and await loc.first.is_visible():
+                text = (await loc.first.inner_text()).strip()
+                if text and len(text) > 1:
+                    info[field] = text
+        except Exception:
+            continue
+
+    if not info["nama_sekolah"] and school_hint:
+        info["nama_sekolah"] = school_hint.strip()
+
+    if not info["nama_sekolah"]:
+        try:
+            for ms in ('meta[property="og:site_name"]', 'meta[name="application-name"]', 'meta[name="school-name"]'):
+                loc = page.locator(ms)
+                if await loc.count() > 0:
+                    content = await loc.first.get_attribute("content")
+                    if content and content.strip():
+                        info["nama_sekolah"] = content.strip()
+                        break
+        except Exception:
+            pass
+
+    if not info["jenjang"]:
+        try:
+            jenjang_code = await page.evaluate("() => typeof RDM_JENJANG !== 'undefined' ? String(RDM_JENJANG) : ''")
+            jenjang_map = {"1": "RA", "2": "MI", "3": "MTs", "4": "MA"}
+            if jenjang_code in jenjang_map:
+                info["jenjang"] = jenjang_map[jenjang_code]
+        except Exception:
+            pass
+
+    if not info["nama_sekolah"] and info["domain"]:
+        domain_parts = info["domain"].split(".")
+        if len(domain_parts) >= 3:
+            possible = domain_parts[-3].replace("-", " ").replace("_", " ").upper()
+            if len(possible) > 2:
+                info["nama_sekolah"] = possible
+
+    if info["nama_sekolah"] and not all(info[k] for k in ("npsn", "status", "jenjang", "alamat")):
+        try:
+            enriched = await asyncio.to_thread(_lookup_satpen_kemendikdasmen, info["nama_sekolah"], info["jenjang"])
+            for k in ("npsn", "status", "jenjang", "alamat"):
+                if not info[k] and enriched.get(k):
+                    info[k] = enriched[k]
+            if enriched.get("nama_sekolah") and len(enriched["nama_sekolah"]) >= len(info["nama_sekolah"]):
+                info["nama_sekolah"] = enriched["nama_sekolah"]
+        except Exception:
+            pass
+
+    if not info["status"] and info["nama_sekolah"]:
+        upper_name = info["nama_sekolah"].upper()
+        if re.match(r"^(MAN|MTSN|MIN|SDN|SMPN|SMAN|SMKN)\b", upper_name):
+            info["status"] = "Negeri"
+        elif re.match(r"^(MAS|MTSS|MIS)\b", upper_name):
+            info["status"] = "Swasta"
+
+    return info
+
+
 async def _launch_headless_browser(pw):
     """Launch a headless Chromium-based browser using configured BROWSER_CHANNEL."""
     launch_kwargs = {"headless": True, "slow_mo": 0}
@@ -1098,12 +1371,35 @@ async def _launch_headless_browser(pw):
     return await pw.chromium.launch(**launch_kwargs)
 
 
-async def _login_headless_page(page, login_url: str, username: str, password: str):
+async def _login_headless_page(page, login_url: str, username: str, password: str) -> str:
     """Navigate to login_url and authenticate, raising on invalid credentials or timeout."""
     page.set_default_timeout(15000)
     await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
+    school_hint = await _extract_school_hint_from_login(page)
     await page.fill(SEL_USER, username)
     await page.fill(SEL_PASS, password)
+    
+    # Handle optional tahun ajaran & semester selectors
+    try:
+        tahun_loc = page.locator(SEL_TAHUN_AJARAN)
+        if await tahun_loc.count() > 0 and await tahun_loc.first.is_visible():
+            options = await tahun_loc.locator('option').all()
+            if len(options) > 1:
+                await tahun_loc.first.select_option(index=1)
+                print(f"[INFO] Selected tahun ajaran: index 1")
+    except Exception as e:
+        print(f"[DEBUG] Tahun ajaran selection skipped: {e}")
+    
+    try:
+        semester_loc = page.locator(SEL_SEMESTER)
+        if await semester_loc.count() > 0 and await semester_loc.first.is_visible():
+            options = await semester_loc.locator('option').all()
+            if len(options) > 1:
+                await semester_loc.first.select_option(index=1)
+                print(f"[INFO] Selected semester: index 1")
+    except Exception as e:
+        print(f"[DEBUG] Semester selection skipped: {e}")
+    
     await page.click(SEL_LOGIN_BTN)
 
     for _ in range(30):
@@ -1112,9 +1408,34 @@ async def _login_headless_page(page, login_url: str, username: str, password: st
             raise ValueError("Username atau password salah.")
         dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
         if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
-            return
+            return school_hint
         await asyncio.sleep(0.35)
     raise TimeoutError("Login timeout — periksa URL RDM atau koneksi server.")
+
+
+async def _ensure_guru_dashboard_ready(page, login_url: str) -> None:
+    """Ensure the authenticated page is on the guru dashboard and sidebar class links are loaded."""
+    dash_loc = page.locator(SEL_DASHBOARD)
+    dashboard_ready = await dash_loc.count() > 0 and await dash_loc.first.is_visible()
+
+    target_dashboard = DASHBOARD_URL if DASHBOARD_URL else login_url.split("/login")[0]
+    if target_dashboard and target_dashboard != login_url and not dashboard_ready:
+        print(f"[INFO] Navigating to dashboard: {target_dashboard}")
+        await page.goto(target_dashboard, wait_until="domcontentloaded", timeout=20000)
+        await page.wait_for_selector(SEL_DASHBOARD, state="visible", timeout=10000)
+    elif not dashboard_ready:
+        await page.wait_for_selector(SEL_DASHBOARD, state="visible", timeout=10000)
+
+    # Wait for sidebar/class links to attach (exclude header /kelas// placeholders; dropdown items may be collapsed)
+    try:
+        await page.wait_for_selector(
+            '.c-sidebar a[href*="/apps/guru/kelas/"]:not([href*="/kelas//"])',
+            state="attached",
+            timeout=15000,
+        )
+        print("[INFO] Sidebar loaded")
+    except Exception:
+        print("[WARNING] Sidebar load timeout, continuing anyway")
 
 
 async def verify_login(login_url: str, username: str, password: str) -> Dict[str, Any]:
@@ -1127,7 +1448,8 @@ async def verify_login(login_url: str, username: str, password: str) -> Dict[str
     try:
         browser = await _launch_headless_browser(pw)
         page = await browser.new_page()
-        await _login_headless_page(page, login_url, username, password)
+        school_hint = await _login_headless_page(page, login_url, username, password)
+        await _ensure_guru_dashboard_ready(page, login_url)
 
         name = ""
         try:
@@ -1136,10 +1458,15 @@ async def verify_login(login_url: str, username: str, password: str) -> Dict[str
             name = (await user_loc.first.inner_text()).strip()
         except Exception:
             pass
+
         subjects = await fetch_teacher_subjects(page, login_url.split("/login")[0])
         walas = await fetch_walas_info(page)
         classes = await fetch_teacher_classes(page)
-        return {"name": name or username, "subjects": subjects, "walas": walas, "classes": classes}
+        
+        # Extract institution info
+        instansi = await extract_instansi_info(page, school_hint)
+
+        return {"name": name or username, "subjects": subjects, "walas": walas, "classes": classes, "instansi": instansi}
     finally:
         if browser:
             await browser.close()
@@ -1165,7 +1492,8 @@ async def generate_template_from_rdm(
     try:
         browser = await _launch_headless_browser(pw)
         page = await browser.new_page()
-        await _login_headless_page(page, login_url, username, password)
+        school_hint = await _login_headless_page(page, login_url, username, password)
+        await _ensure_guru_dashboard_ready(page, login_url)
 
         current_url = page.url or ""
         base_root = (
@@ -1177,7 +1505,10 @@ async def generate_template_from_rdm(
         raw_classes = await page.evaluate(
             """() => {
                 const items = [];
-                const links = document.querySelectorAll('.c-sidebar a[href*="/apps/guru/kelas/"]');
+                let links = document.querySelectorAll('.c-sidebar a[href*="/apps/guru/kelas/"]');
+                if (!links.length) {
+                    links = document.querySelectorAll('a[href*="/apps/guru/kelas/"]');
+                }
                 for (const a of links) {
                     const text = (a.innerText || a.textContent || '').trim();
                     const href = a.getAttribute('href') || '';
@@ -1334,6 +1665,304 @@ async def generate_template_from_rdm(
             "total_classes": len(classes),
             "total_students": len(all_rows),
             "class_summary": class_summary,
+        }
+    finally:
+        if browser:
+            await browser.close()
+        await pw.stop()
+
+
+async def download_legger_from_rdm(
+    login_url: str,
+    username: str,
+    password: str,
+    output_dir: Path,
+    on_progress=None,
+) -> Dict[str, Any]:
+    """Login to RDM and download Legger Excel file(s) for Wali Kelas or Proktor."""
+    if not username or not password:
+        raise ValueError("Username dan Password wajib diisi.")
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    pw = await async_playwright().start()
+    browser = None
+    try:
+        browser = await _launch_headless_browser(pw)
+        page = await browser.new_page()
+        await _login_headless_page(page, login_url, username, password)
+        if "/proktor/" not in (page.url or ""):
+            await _ensure_guru_dashboard_ready(page, login_url)
+
+        current_url = page.url or ""
+        is_proktor = "/proktor/" in current_url
+        if "/apps/" in current_url:
+            base_root = current_url.split("/apps/")[0].rstrip("/")
+        elif is_proktor:
+            base_root = current_url.split("/proktor/")[0].rstrip("/")
+        else:
+            base_root = login_url.split("/login")[0].rstrip("/")
+
+        walas_kelas = ""
+        if not is_proktor:
+            try:
+                walas_info = await fetch_walas_info(page)
+                if isinstance(walas_info, dict):
+                    walas_kelas = (walas_info.get("kelas") or "").strip()
+                elif isinstance(walas_info, str):
+                    walas_kelas = walas_info.strip()
+            except Exception:
+                pass
+
+        candidate_pages: List[str] = []
+        if is_proktor:
+            discovered_proktor_pages: List[str] = []
+            sidebar_links: List[str] = []
+            try:
+                sidebar_links = await page.evaluate(
+                    """() => {
+                        const out = [];
+                        for (const a of document.querySelectorAll('a[href]')) {
+                            const href = a.href || '';
+                            if (!href || href.startsWith('javascript:') || href.endsWith('#')) continue;
+                            const lower = href.toLowerCase();
+                            if (lower.includes('/proktor/') && !out.includes(href)) {
+                                out.push(href);
+                            }
+                        }
+                        return out;
+                    }"""
+                )
+                for href in sidebar_links:
+                    lower = href.lower()
+                    if any(k in lower for k in ("legger", "rapor", "cetak", "rekap")):
+                        discovered_proktor_pages.append(href)
+            except Exception:
+                discovered_proktor_pages = []
+                sidebar_links = []
+
+            if on_progress and sidebar_links:
+                all_menus = ", ".join(u.split("/proktor/")[-1] for u in sidebar_links)
+                on_progress(0, 0, f"Menu Proktor ({len(sidebar_links)}): {all_menus}")
+
+            prefix = f"{base_root}/apps/proktor" if "/apps/" in current_url else f"{base_root}/proktor"
+            raw_candidates = [
+                current_url,
+                *discovered_proktor_pages,
+                f"{prefix}/rapor",
+                f"{prefix}/legger",
+                f"{prefix}/cetak/legger",
+                f"{prefix}/cetak/rapor",
+            ]
+            for url in raw_candidates:
+                if url and url not in candidate_pages:
+                    candidate_pages.append(url)
+        else:
+            candidate_pages.append(f"{base_root}/apps/guru/walas/rapor")
+
+        legger_links = []
+        last_nav_error: Optional[str] = None
+        page_diagnostics: List[str] = []
+        for idx_page, target_url in enumerate(candidate_pages):
+            if on_progress:
+                on_progress(0, 0, f"Membuka {target_url}...")
+            if not (idx_page == 0 and target_url == current_url):
+                try:
+                    resp = await page.goto(target_url, wait_until="networkidle", timeout=30000)
+                    if resp is not None and resp.status >= 400:
+                        last_nav_error = f"HTTP {resp.status} pada {target_url}"
+                        print(f"[WARNING] Auto Legger skip {target_url}: HTTP {resp.status}")
+                        continue
+                except Exception as nav_exc:
+                    last_nav_error = f"{target_url}: {nav_exc}"
+                    print(f"[WARNING] Auto Legger gagal membuka {target_url}: {nav_exc}")
+                    continue
+
+            found = await page.evaluate(
+                """() => {
+                    const out = [];
+                    const seen = new Set();
+                    const candidates = Array.from(document.querySelectorAll('a[href]')).filter((a) => {
+                        if (a.closest('.c-sidebar')) return false;
+                        const href = (a.getAttribute('href') || '').toLowerCase();
+                        const text = (a.innerText || a.textContent || '').toLowerCase();
+                        const title = (a.getAttribute('title') || a.getAttribute('data-original-title') || '').toLowerCase();
+                        if (href.includes('leggerexcel')) return true;
+                        if (href.includes('legger') && !href.startsWith('#') && !href.startsWith('javascript:')) {
+                            return true;
+                        }
+                        if ((text.includes('legger') || title.includes('legger')) && (href.includes('excel') || href.includes('xlsx') || href.includes('cetak') || href.includes('download'))) {
+                            return true;
+                        }
+                        return false;
+                    });
+                    for (const a of candidates) {
+                        const href = a.getAttribute('href') || '';
+                        if (!href || seen.has(href)) continue;
+                        seen.add(href);
+                        let label = (a.innerText || a.textContent || a.getAttribute('title') || '').trim();
+                        const row = a.closest('tr');
+                        if (row) {
+                            const rowTxt = (row.innerText || '').replace(/\\s+/g, ' ').trim();
+                            if (rowTxt) label = rowTxt.slice(0, 60);
+                        }
+                        out.push({ href, label });
+                    }
+                    return out;
+                }"""
+            )
+            if found:
+                legger_links = found
+                break
+
+            # On /apps/proktor/cetakrapor, Legger Excel links appear after selecting Tingkat & Kelas
+            if is_proktor and "/cetakrapor" in target_url:
+                try:
+                    sels = page.locator("select")
+                    if await sels.count() >= 2:
+                        tingkat_opts = await sels.nth(0).evaluate(
+                            "el => Array.from(el.options).map(o => ({v: o.value, t: o.text.trim()}))"
+                        )
+                        valid_tingkat = [o for o in tingkat_opts if o["v"]]
+                        discovered_by_kelas: List[Dict[str, str]] = []
+                        href_template: Optional[str] = None
+                        sample_kelas_val: Optional[str] = None
+
+                        for t_opt in valid_tingkat:
+                            if on_progress:
+                                on_progress(0, 0, f"Membaca daftar kelas Tingkat {t_opt['t']}...")
+                            await sels.nth(0).select_option(value=t_opt["v"])
+                            # Wait for second select (Kelas) to populate
+                            kelas_opts: List[Dict[str, str]] = []
+                            for _ in range(25):
+                                kelas_opts = await sels.nth(1).evaluate(
+                                    "el => Array.from(el.options).map(o => ({v: o.value, t: o.text.trim()}))"
+                                )
+                                if len([o for o in kelas_opts if o["v"]]) > 0:
+                                    break
+                                await asyncio.sleep(0.2)
+
+                            valid_kelas = [o for o in kelas_opts if o["v"]]
+                            if not valid_kelas:
+                                continue
+
+                            if href_template is None:
+                                first_k = valid_kelas[0]
+                                await sels.nth(1).select_option(value=first_k["v"])
+                                for _ in range(25):
+                                    sample_href = await page.evaluate(
+                                        """() => {
+                                            const a = document.querySelector('a[href*="leggerexcel"]');
+                                            return a ? a.href : null;
+                                        }"""
+                                    )
+                                    if sample_href and first_k["v"] in sample_href:
+                                        href_template = sample_href
+                                        sample_kelas_val = first_k["v"]
+                                        break
+                                    await asyncio.sleep(0.2)
+
+                            if href_template and sample_kelas_val:
+                                for k_opt in valid_kelas:
+                                    discovered_by_kelas.append(
+                                        {
+                                            "href": href_template.replace(sample_kelas_val, k_opt["v"]),
+                                            "label": k_opt["t"],
+                                        }
+                                    )
+
+                        if discovered_by_kelas:
+                            legger_links = discovered_by_kelas
+                            break
+                except Exception as cetak_exc:
+                    print(f"[WARNING] Gagal membaca filter cetakrapor: {cetak_exc}")
+
+            if is_proktor:
+                try:
+                    diag = await page.evaluate(
+                        """() => {
+                            const selects = Array.from(document.querySelectorAll('select')).map(s => {
+                                const name = s.name || s.id || '?';
+                                const opts = Array.from(s.options).slice(0, 4).map(o => o.text.trim()).join('|');
+                                return `${name}[${s.options.length}:${opts}]`;
+                            });
+                            const btns = Array.from(document.querySelectorAll('a, button')).filter(el => {
+                                if (el.closest('.c-sidebar')) return false;
+                                const t = (el.innerText || el.getAttribute('title') || el.getAttribute('onclick') || el.getAttribute('href') || '').toLowerCase();
+                                return t.includes('legger') || t.includes('excel') || t.includes('cetak') || t.includes('rapor') || t.includes('unduh');
+                            }).slice(0, 8).map(el => {
+                                const tag = el.tagName.toLowerCase();
+                                const txt = (el.innerText || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 25);
+                                const href = el.getAttribute('href') || '';
+                                const oc = el.getAttribute('onclick') || '';
+                                return `${tag}("${txt}" href=${href} onclick=${oc})`;
+                            });
+                            const rows = document.querySelectorAll('table tbody tr').length;
+                            return { url: location.pathname, rows, selects, btns };
+                        }"""
+                    )
+                    page_diagnostics.append(
+                        f"{diag['url']} (rows={diag['rows']}, selects={diag['selects']}, btns={diag['btns']})"
+                    )
+                except Exception:
+                    pass
+
+        if not legger_links:
+            if on_progress and page_diagnostics:
+                for d in page_diagnostics:
+                    on_progress(0, 0, f"Diagnostik: {d}")
+            detail = f" ({last_nav_error})" if last_nav_error else ""
+            raise ValueError(
+                f"Link Legger Excel tidak ditemukan. Pastikan akun ini memiliki akses Wali Kelas atau Proktor RDM.{detail}"
+            )
+
+        downloaded_files: List[str] = []
+        total = len(legger_links)
+        for idx, item in enumerate(legger_links, start=1):
+            href = item["href"]
+            lbl = item.get("label") or f"kelas_{idx}"
+            if on_progress:
+                on_progress(idx, total, f"Mengunduh Legger {idx}/{total} ({lbl})...")
+
+            async with page.expect_download(timeout=30000) as dl_info:
+                await page.evaluate(
+                    """(h) => {
+                        let a = document.querySelector(`a[href="${h}"]`);
+                        if (a) {
+                            a.click();
+                            return;
+                        }
+                        a = document.createElement('a');
+                        a.href = h;
+                        a.style.display = 'none';
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                    }""",
+                    href,
+                )
+            download = await dl_info.value
+            suggested = download.suggested_filename or f"legger_{idx}.xlsx"
+            ext = Path(suggested).suffix or ".xlsx"
+            if total == 1 and walas_kelas:
+                safe_cls = re.sub(r"[^A-Za-z0-9._-]+", "_", walas_kelas).strip("_")
+                filename = f"Legger_{safe_cls}_{username}{ext}"
+            elif total == 1:
+                filename = f"Legger_{username}{ext}"
+            else:
+                safe_lbl = re.sub(r"[^A-Za-z0-9._-]+", "_", item.get("label") or f"kelas_{idx}").strip("_")
+                filename = f"Legger_{idx:02d}_{safe_lbl}{ext}"
+
+            dest = output_dir / filename
+            await download.save_as(str(dest))
+            downloaded_files.append(str(dest))
+
+        return {
+            "output_dir": str(output_dir),
+            "files": downloaded_files,
+            "count": len(downloaded_files),
+            "walas": walas_kelas,
         }
     finally:
         if browser:
@@ -1506,7 +2135,22 @@ class RDMGuruMultiFiller(RDMFormFiller):
                     grp["scores"].append((nisn_str, score))
                 continue
 
-            # Wide format: Sumatif column(s) and/or SAS column
+            # Wide format: Sumatif column(s) and/or SAS column (with optional Materi N / KKTP N)
+            materi_per_tp: Dict[str, str] = {}
+            kktp_per_tp: Dict[str, str] = {}
+            for col_key, col_val in row.items():
+                if col_key is None or col_val is None or str(col_val).strip() == "":
+                    continue
+                ck = str(col_key).strip().lower()
+                if ck.startswith("materi"):
+                    suffix = re.sub(r"[^0-9]", "", ck)
+                    if suffix:
+                        materi_per_tp[suffix] = str(col_val).strip()
+                elif ck.startswith("kktp"):
+                    suffix = re.sub(r"[^0-9]", "", ck)
+                    if suffix:
+                        kktp_per_tp[suffix] = str(_clean_score(col_val))
+
             for col_key, col_val in row.items():
                 if col_key is None or col_val is None or str(col_val).strip() == "":
                     continue
@@ -1514,9 +2158,15 @@ class RDMGuruMultiFiller(RDMFormFiller):
                 if ck.startswith("sumatif"):
                     suffix = re.sub(r"[^0-9]", "", ck)
                     tp_num = suffix if suffix else tp_ke
+                    tp_kktp = kktp_per_tp.get(tp_num, kktp)
+                    tp_materi = materi_per_tp.get(tp_num, materi)
                     grp = entry["sumatif"].setdefault(
-                        tp_num, {"kktp": kktp, "materi": materi, "scores": []}
+                        tp_num, {"kktp": tp_kktp, "materi": tp_materi, "scores": []}
                     )
+                    if tp_num in materi_per_tp and grp["materi"] == "Capaian Pembelajaran":
+                        grp["materi"] = materi_per_tp[tp_num]
+                    if tp_num in kktp_per_tp and grp["kktp"] == "70":
+                        grp["kktp"] = kktp_per_tp[tp_num]
                     grp["scores"].append((nisn_str, _clean_score(col_val)))
                 elif ck in ("sas", "nilai_sas", "asas"):
                     entry["sas"].append((nisn_str, _clean_score(col_val)))
@@ -1889,6 +2539,7 @@ class RDMGuruMultiFiller(RDMFormFiller):
         jam_perminggu: str = "2",
         bobot_sumatif: str = "7",
         bobot_sas: str = "3",
+        nilai_mode: str = "",
     ):
         """Run multi-class Sumatif & SAS automation with jeda/pause support."""
         self.start_time = time.perf_counter()
@@ -1902,6 +2553,16 @@ class RDMGuruMultiFiller(RDMFormFiller):
         self.jam_perminggu = str(jam_perminggu).strip() or "2"
         self.bobot_sumatif = str(bobot_sumatif).strip() or "7"
         self.bobot_sas = str(bobot_sas).strip() or "0"
+        mode_norm = (nilai_mode or getattr(self.form_def, "nilai_mode", "") or "all").strip().lower()
+        run_sumatif = mode_norm in ("all", "sumatif", "semua")
+        run_sas = mode_norm in ("all", "sas", "asas", "semua")
+        mode_label = (
+            "Sumatif Saja"
+            if (run_sumatif and not run_sas)
+            else "SAS / ASAS Saja"
+            if (run_sas and not run_sumatif)
+            else "Semua (Sumatif & SAS)"
+        )
 
         # Track missing NISN: list of dict {nisn, nama, kelas, mapel, label_type}
         self.missing_nisn = []
@@ -1914,6 +2575,7 @@ class RDMGuruMultiFiller(RDMFormFiller):
         print(f"   ⏱️  Delay operasi: {delay}s | Delay kelas: {delay_class}s"
               f"{' | Pause tiap kelas: ON' if pause_each_class else ''}"
               f"{' | Pause error: ON' if pause_on_error else ''}")
+        print(f"   Mode Nilai: {mode_label}")
         if self.set_bobot:
             print(
                 f"   ⚖️  Atur Bobot: ON (Jam/Minggu={self.jam_perminggu}, "
@@ -1959,19 +2621,23 @@ class RDMGuruMultiFiller(RDMFormFiller):
                     )
                     await self._jeda_operasi()
 
-                for tp_ke, meta in payload["sumatif"].items():
-                    await self._check_pause_stop()
-                    await self._fill_sumatif_tp(base_url, tp_ke, meta, kelas_name, mapel_name)
-                    self.success_count += 1
-                    class_ok = True
-                    await self._jeda_operasi()
+                if run_sumatif:
+                    for tp_ke, meta in payload["sumatif"].items():
+                        await self._check_pause_stop()
+                        await self._fill_sumatif_tp(base_url, tp_ke, meta, kelas_name, mapel_name)
+                        self.success_count += 1
+                        class_ok = True
+                        await self._jeda_operasi()
 
-                if payload["sas"]:
+                if run_sas and payload["sas"]:
                     await self._check_pause_stop()
                     await self._fill_sas(base_url, payload["sas"], kelas_name, mapel_name)
                     self.success_count += 1
                     class_ok = True
                     await self._jeda_operasi()
+
+                if not class_ok:
+                    print(f"[INFO] Tidak ada nilai yang sesuai mode '{mode_label}' untuk {label}, dilewati.")
 
                 if class_ok:
                     processed_classes.append({
