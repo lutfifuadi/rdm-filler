@@ -2488,20 +2488,21 @@ class RDMGuiApp(ctk.CTk):
         """Background worker to check for updates."""
         try:
             import urllib.request
+            import urllib.error
             import json
             from dotenv import dotenv_values
             
             # Get repo from .env (with fallback)
-            env_values = dotenv_values(ENV_FILE)
-            repo = env_values.get("GITHUB_REPO", "lutfifuadi/rdm-filler").strip()
+            env_values = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
+            repo = (env_values.get("GITHUB_REPO") or "lutfifuadi/rdm-filler").strip()
             if not repo:
                 repo = "lutfifuadi/rdm-filler"
             
             repo_url = f"https://api.github.com/repos/{repo}/releases/latest"
             
-            # Optional: GitHub token for higher rate limit (private repos)
+            # Optional: GitHub token for higher rate limit or private repos
             headers = {'User-Agent': 'RDM-Auto-Filler'}
-            github_token = env_values.get("GITHUB_TOKEN", "").strip()
+            github_token = (env_values.get("GITHUB_TOKEN") or "").strip()
             if github_token:
                 headers['Authorization'] = f'Bearer {github_token}'
             
@@ -2523,6 +2524,17 @@ class RDMGuiApp(ctk.CTk):
                 }, None))
             else:
                 self.log_queue.put(("update_none", f"Anda sudah menggunakan versi terbaru (v{current_version}).", None))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                msg = (
+                    "Gagal cek update (404 Not Found): Release belum tersedia atau "
+                    "repository bersifat private (isi GITHUB_TOKEN di .env jika private)."
+                )
+            elif exc.code in (401, 403):
+                msg = f"Gagal cek update (HTTP {exc.code}): Token tidak valid atau batas akses GitHub API tercapai."
+            else:
+                msg = f"Gagal cek update: HTTP Error {exc.code}: {exc.reason}"
+            self.log_queue.put(("update_error", msg, None))
         except Exception as exc:
             self.log_queue.put(("update_error", f"Gagal cek update: {exc}", None))
         finally:

@@ -5,7 +5,7 @@ a = Analysis(
     ['gui.py'],
     pathex=[],
     binaries=[],
-    datas=[('forms', 'forms'), ('data', 'data'), ('.env', '.'), ('app_icon.ico', '.')],
+    datas=[('forms', 'forms'), ('data', 'data'), ('app_icon.ico', '.')],
     hiddenimports=['customtkinter', 'playwright', 'playwright.async_api', 'pandas', 'openpyxl', 'dotenv', 'tkinter', 'tkinter.filedialog', 'tkinter.messagebox', 'tkinter.font'],
     hookspath=[],
     hooksconfig={},
