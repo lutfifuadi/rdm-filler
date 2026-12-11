@@ -898,6 +898,7 @@ class RDMGuiApp(ctk.CTk):
         self.user_badge_var = tk.StringVar(value="👤 Akun: Belum Login")
         self.teacher_subjects_var = tk.StringVar(value="")
         self.walas_var = tk.StringVar(value="")
+        self.instansi_var = tk.StringVar(value="")
         self.instansi_data: Optional[Dict[str, str]] = None  # Data instansi dari RDM (domain, nama_sekolah, npsn, status, jenjang, alamat)
         # User profile data (populated after login)
         self.profile_name: str = ""
@@ -935,6 +936,26 @@ class RDMGuiApp(ctk.CTk):
         self.nilai_mode_var = tk.StringVar(value="Semua (Sumatif & SAS)")
         self.delay_op_var = tk.StringVar(value="2.0")
         self.delay_class_var = tk.StringVar(value="3.0")
+
+        # Download Center state
+        self.dl_output_dir_var = tk.StringVar(value=str(DATA_DIR / "Download_RDM"))
+        self.dl_headless_var = tk.BooleanVar(value=True)
+        self.dl_folder_struct_var = tk.StringVar(value="Per Jenis Dokumen")
+        self.dl_scope_var = tk.StringVar(value="all")
+        self.dl_doc_vars: Dict[str, tk.BooleanVar] = {
+            "rapor": tk.BooleanVar(value=True),
+            "nilai": tk.BooleanVar(value=True),
+            "sampul": tk.BooleanVar(value=False),
+            "identitas": tk.BooleanVar(value=False),
+            "legger_pdf": tk.BooleanVar(value=False),
+            "legger_excel": tk.BooleanVar(value=False),
+            "template_rdm": tk.BooleanVar(value=False),
+        }
+        self.dl_classes_data: List[Dict[str, Any]] = []
+        self.dl_class_vars: Dict[str, tk.BooleanVar] = {}
+        self.dl_is_running = False
+        self.dl_cancel_event = threading.Event()
+        self.dl_status_var = tk.StringVar(value="Siap mengunduh dokumen RDM.")
 
         self._build_layout()
         self._apply_prevent_sleep(self.prevent_sleep_var.get())
@@ -996,9 +1017,9 @@ class RDMGuiApp(ctk.CTk):
         self.grid_rowconfigure(1, weight=1)
 
         # --- Left Sidebar ---
-        self.sidebar = ctk.CTkFrame(self, width=210, corner_radius=0)
+        self.sidebar = ctk.CTkFrame(self, width=220, corner_radius=0)
         self.sidebar.grid(row=0, column=0, rowspan=3, sticky="nsew")
-        self.sidebar.grid_rowconfigure(5, weight=1)  # Push switches to bottom
+        self.sidebar.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
             self.sidebar,
@@ -1011,16 +1032,18 @@ class RDMGuiApp(ctk.CTk):
             text="Asisten Input Data RDM",
             font=self.font_small,
             text_color=("gray40", "gray65"),
-        ).grid(row=1, column=0, padx=20, pady=(0, 22), sticky="w")
+        ).grid(row=1, column=0, padx=20, pady=(0, 18), sticky="w")
 
         self.nav_buttons: Dict[str, ctk.CTkButton] = {}
         nav_items = [
             ("run", "▶  Otomatisasi"),
+            ("download", "📥  Pusat Download"),
             ("profile", "👤  Profil"),
             ("settings", "⚙  Pengaturan Akun"),
             ("guide", "ℹ  Panduan Singkat"),
         ]
-        for idx, (key, label) in enumerate(nav_items, start=2):
+        nav_start_row = 2
+        for idx, (key, label) in enumerate(nav_items, start=nav_start_row):
             btn = ctk.CTkButton(
                 self.sidebar,
                 text=label,
@@ -1030,27 +1053,40 @@ class RDMGuiApp(ctk.CTk):
                 font=self.font_body_bold,
                 command=lambda k=key: self._show_page(k),
             )
-            btn.grid(row=idx, column=0, padx=16, pady=6, sticky="ew")
+            btn.grid(row=idx, column=0, padx=16, pady=4, sticky="ew")
             self.nav_buttons[key] = btn
 
-        # Prevent Sleep & Appearance switches at bottom of sidebar
-        self.prevent_sleep_switch = ctk.CTkSwitch(
+        # Empty spacer row pushes bottom controls down without colliding with nav items
+        spacer_row = nav_start_row + len(nav_items)
+        self.sidebar.grid_rowconfigure(spacer_row, weight=1)
+
+        ctk.CTkFrame(
             self.sidebar,
+            height=1,
+            fg_color=("gray80", "gray26"),
+        ).grid(row=spacer_row + 1, column=0, padx=16, pady=(8, 12), sticky="ew")
+
+        # Prevent Sleep & Appearance switches at bottom of sidebar
+        sidebar_bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        sidebar_bottom.grid(row=spacer_row + 2, column=0, padx=20, pady=(0, 20), sticky="sew")
+
+        self.prevent_sleep_switch = ctk.CTkSwitch(
+            sidebar_bottom,
             text="Prevent Sleep",
             font=self.font_body,
             variable=self.prevent_sleep_var,
             command=self._toggle_prevent_sleep,
         )
-        self.prevent_sleep_switch.grid(row=5, column=0, padx=20, pady=(10, 4), sticky="sw")
+        self.prevent_sleep_switch.pack(anchor="w", pady=(0, 10))
 
         self.dark_switch = ctk.CTkSwitch(
-            self.sidebar,
+            sidebar_bottom,
             text="Dark Mode",
             font=self.font_body,
             variable=self.dark_mode_var,
             command=self._toggle_appearance,
         )
-        self.dark_switch.grid(row=6, column=0, padx=20, pady=(6, 22), sticky="sw")
+        self.dark_switch.pack(anchor="w")
 
         # --- Top Header Bar (User Info & Live Timer) ---
         self.top_header = ctk.CTkFrame(self, height=52, corner_radius=0, fg_color=("gray90", "gray14"))
@@ -1116,6 +1152,19 @@ class RDMGuiApp(ctk.CTk):
         self.walas_badge.pack(side="left", padx=(8, 0))
         self.walas_badge.pack_forget()  # Hidden by default
 
+        self.instansi_badge = ctk.CTkLabel(
+            header_right,
+            textvariable=self.instansi_var,
+            font=self.font_small,
+            corner_radius=8,
+            fg_color=("#4b5563", "#374151"),
+            text_color="white",
+            padx=10,
+            pady=5,
+        )
+        self.instansi_badge.pack(side="left", padx=(8, 0))
+        self.instansi_badge.pack_forget()  # Hidden by default
+
         # --- Main Content Container ---
         self.content_area = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
         self.content_area.grid(row=1, column=1, sticky="nsew", padx=18, pady=(12, 8))
@@ -1124,6 +1173,7 @@ class RDMGuiApp(ctk.CTk):
 
         self.pages: Dict[str, ctk.CTkFrame] = {}
         self._build_run_page()
+        self._build_download_page()
         self._build_profile_page()
         self._build_settings_page()
         self._build_guide_page()
@@ -1164,6 +1214,7 @@ class RDMGuiApp(ctk.CTk):
     def _show_page(self, page_key: str):
         titles = {
             "run": "Otomatisasi Formulir",
+            "download": "Pusat Download Dokumen RDM",
             "profile": "Profil Akun & Instansi",
             "settings": "Pengaturan Akun",
             "guide": "Panduan Singkat",
@@ -1310,6 +1361,17 @@ class RDMGuiApp(ctk.CTk):
             command=self._browse_data_file,
         ).pack(side="left", padx=(0, 6))
 
+        ctk.CTkButton(
+            file_btn_box,
+            text="👁 Preview",
+            width=90,
+            font=self.font_body,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=self._preview_data_file,
+        ).pack(side="left", padx=(0, 6))
+
         self.btn_gen_template = ctk.CTkButton(
             file_btn_box,
             text="📥 Template RDM",
@@ -1393,6 +1455,7 @@ class RDMGuiApp(ctk.CTk):
         # Row 3: Optional Bobot Settings for Guru Multi-Kelas
         bobot_row = ctk.CTkFrame(card_opt, fg_color="transparent")
         bobot_row.grid(row=3, column=0, columnspan=4, padx=16, pady=(0, 14), sticky="ew")
+        self.bobot_row = bobot_row
 
         ctk.CTkSwitch(
             bobot_row,
@@ -1432,6 +1495,7 @@ class RDMGuiApp(ctk.CTk):
         # Row 4: Mode Nilai (Semua / Sumatif Saja / SAS Saja) for Guru Multi-Kelas
         mode_row = ctk.CTkFrame(card_opt, fg_color="transparent")
         mode_row.grid(row=4, column=0, columnspan=4, padx=16, pady=(0, 14), sticky="ew")
+        self.mode_row = mode_row
 
         ctk.CTkLabel(mode_row, text="Bagian Nilai:", font=self.font_body).pack(side="left", padx=(0, 10))
         self.nilai_mode_seg = ctk.CTkSegmentedButton(
@@ -1538,6 +1602,18 @@ class RDMGuiApp(ctk.CTk):
             command=self._clear_log,
         ).pack(side="right")
 
+        ctk.CTkButton(
+            btn_row,
+            text="💾 Simpan Log",
+            height=38,
+            width=112,
+            font=self.font_body,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray85"),
+            command=self._save_log,
+        ).pack(side="right", padx=(0, 6))
+
         self.progress = ctk.CTkProgressBar(action_bar, mode="indeterminate", height=6)
         self.progress.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         self.progress.set(0)
@@ -1564,6 +1640,275 @@ class RDMGuiApp(ctk.CTk):
         self.log_text.tag_config("ERROR", foreground="#ff6b6b")
         self.log_text.tag_config("SUCCESS", foreground="#51cf66")
         self.log_text.tag_config("WARNING", foreground="#fcc419")
+
+    # ------------------------------------------------------------------
+    # Page 1B: Pusat Download Dokumen RDM
+    # ------------------------------------------------------------------
+    def _build_download_page(self):
+        page = ctk.CTkFrame(self.content_area, fg_color="transparent")
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(3, weight=1)
+        self.pages["download"] = page
+
+        # Card 1: Folder & Options
+        card_cfg = ctk.CTkFrame(page, corner_radius=12)
+        card_cfg.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        card_cfg.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            card_cfg,
+            text="1. Folder Tujuan & Pengaturan",
+            font=self.font_h2,
+        ).grid(row=0, column=0, columnspan=3, padx=16, pady=(10, 6), sticky="w")
+
+        ctk.CTkLabel(card_cfg, text="Folder Simpan", width=110, anchor="w", font=self.font_body).grid(
+            row=1, column=0, padx=(16, 8), pady=4, sticky="w"
+        )
+        ctk.CTkEntry(
+            card_cfg,
+            textvariable=self.dl_output_dir_var,
+            font=self.font_body,
+            height=34,
+        ).grid(row=1, column=1, padx=(0, 8), pady=4, sticky="ew")
+
+        folder_btns = ctk.CTkFrame(card_cfg, fg_color="transparent")
+        folder_btns.grid(row=1, column=2, padx=(0, 16), pady=4, sticky="e")
+
+        ctk.CTkButton(
+            folder_btns,
+            text="Pilih Folder...",
+            width=105,
+            height=34,
+            font=self.font_body_bold,
+            command=self._dl_browse_output_dir,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            folder_btns,
+            text="📂 Buka",
+            width=74,
+            height=34,
+            font=self.font_body,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=self._dl_open_output_dir,
+        ).pack(side="left")
+
+        opt_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
+        opt_row.grid(row=2, column=0, columnspan=3, padx=16, pady=(4, 10), sticky="ew")
+
+        ctk.CTkLabel(opt_row, text="Struktur Folder:", font=self.font_body).pack(side="left", padx=(0, 8))
+        ctk.CTkOptionMenu(
+            opt_row,
+            values=["Per Jenis Dokumen", "Per Kelas"],
+            variable=self.dl_folder_struct_var,
+            width=170,
+            height=30,
+            font=self.font_body,
+        ).pack(side="left", padx=(0, 20))
+
+        ctk.CTkSwitch(
+            opt_row,
+            text="Mode Headless (tanpa tampilan browser)",
+            font=self.font_body,
+            variable=self.dl_headless_var,
+        ).pack(side="left")
+
+        # Card 2: Document Selection
+        card_doc = ctk.CTkFrame(page, corner_radius=12)
+        card_doc.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        card_doc.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        doc_hdr = ctk.CTkFrame(card_doc, fg_color="transparent")
+        doc_hdr.grid(row=0, column=0, columnspan=4, padx=16, pady=(10, 6), sticky="ew")
+        ctk.CTkLabel(doc_hdr, text="2. Pilih Dokumen RDM (Cetak Rapor Proktor)", font=self.font_h2).pack(side="left")
+        ctk.CTkButton(
+            doc_hdr,
+            text="Reset",
+            width=64,
+            height=26,
+            font=self.font_small,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray85"),
+            command=lambda: self._dl_set_all_docs(False),
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            doc_hdr,
+            text="Pilih Semua",
+            width=88,
+            height=26,
+            font=self.font_small,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=lambda: self._dl_set_all_docs(True),
+        ).pack(side="right")
+
+        doc_items = [
+            ("rapor", "📄 Rapor (Semua Rapor)"),
+            ("nilai", "📊 Nilai (Semua Nilai)"),
+            ("sampul", "📕 Sampul"),
+            ("identitas", "🪪 Identitas"),
+            ("legger_pdf", "📑 Legger PDF"),
+            ("legger_excel", "📗 Legger Excel (.xlsx)"),
+            ("template_rdm", "📝 Template RDM (.xlsx)"),
+        ]
+        for idx, (key, text_lbl) in enumerate(doc_items):
+            r_pos = 1 + (idx // 4)
+            c_pos = idx % 4
+            pad_b = (0, 10) if r_pos == 2 else (0, 4)
+            ctk.CTkCheckBox(
+                card_doc,
+                text=text_lbl,
+                variable=self.dl_doc_vars[key],
+                font=self.font_body,
+            ).grid(row=r_pos, column=c_pos, padx=16, pady=pad_b, sticky="w")
+
+        # Card 3: Class Filter
+        card_cls = ctk.CTkFrame(page, corner_radius=12)
+        card_cls.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        card_cls.grid_columnconfigure(0, weight=1)
+
+        cls_hdr = ctk.CTkFrame(card_cls, fg_color="transparent")
+        cls_hdr.grid(row=0, column=0, padx=16, pady=(10, 6), sticky="ew")
+
+        ctk.CTkLabel(cls_hdr, text="3. Target Tingkat & Kelas", font=self.font_h2).pack(side="left", padx=(0, 16))
+        ctk.CTkRadioButton(
+            cls_hdr,
+            text="Semua Kelas",
+            variable=self.dl_scope_var,
+            value="all",
+            font=self.font_body,
+            command=self._dl_on_scope_change,
+        ).pack(side="left", padx=(0, 14))
+        ctk.CTkRadioButton(
+            cls_hdr,
+            text="Pilih Kelas Tertentu",
+            variable=self.dl_scope_var,
+            value="selected",
+            font=self.font_body,
+            command=self._dl_on_scope_change,
+        ).pack(side="left")
+
+        self.btn_dl_fetch_classes = ctk.CTkButton(
+            cls_hdr,
+            text="↻ Ambil Daftar Kelas",
+            width=146,
+            height=30,
+            font=self.font_body_bold,
+            fg_color=("#1f4e78", "#1a3f63"),
+            hover_color=("#163a59", "#132f4a"),
+            command=self._dl_start_fetch_classes,
+        )
+        self.btn_dl_fetch_classes.pack(side="right")
+
+        self.dl_cls_tools = ctk.CTkFrame(card_cls, fg_color="transparent")
+        self.dl_cls_tools.grid(row=1, column=0, padx=16, pady=(0, 4), sticky="ew")
+        ctk.CTkButton(
+            self.dl_cls_tools,
+            text="Centang Semua",
+            width=105,
+            height=24,
+            font=self.font_small,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=lambda: self._dl_set_all_classes(True),
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            self.dl_cls_tools,
+            text="Hapus Pilihan",
+            width=98,
+            height=24,
+            font=self.font_small,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray85"),
+            command=lambda: self._dl_set_all_classes(False),
+        ).pack(side="left")
+
+        self.dl_classes_scroll = ctk.CTkScrollableFrame(card_cls, height=110, corner_radius=8)
+        self.dl_classes_scroll.grid(row=2, column=0, padx=16, pady=(0, 10), sticky="ew")
+        self.dl_classes_scroll.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        ctk.CTkLabel(
+            self.dl_classes_scroll,
+            text="Mode 'Semua Kelas' aktif — klik 'Ambil Daftar Kelas' jika ingin memilih kelas tertentu.",
+            font=self.font_small,
+            text_color=("gray45", "gray60"),
+        ).grid(row=0, column=0, columnspan=4, padx=8, pady=12, sticky="w")
+        self.dl_cls_tools.grid_remove()
+
+        # Card 4: Action & Log
+        card_dl_log = ctk.CTkFrame(page, corner_radius=12)
+        card_dl_log.grid(row=3, column=0, sticky="nsew")
+        card_dl_log.grid_columnconfigure(0, weight=1)
+        card_dl_log.grid_rowconfigure(3, weight=1)
+
+        dl_act_row = ctk.CTkFrame(card_dl_log, fg_color="transparent")
+        dl_act_row.grid(row=0, column=0, padx=16, pady=(10, 6), sticky="ew")
+
+        self.btn_dl_start = ctk.CTkButton(
+            dl_act_row,
+            text="▶  Mulai Download",
+            height=38,
+            width=170,
+            font=self.font_h2,
+            fg_color="#1f6e43",
+            hover_color="#175634",
+            command=self._dl_start_download,
+        )
+        self.btn_dl_start.pack(side="left", padx=(0, 8))
+
+        self.btn_dl_stop = ctk.CTkButton(
+            dl_act_row,
+            text="⏹  Hentikan",
+            height=38,
+            width=120,
+            font=self.font_body_bold,
+            fg_color="#b83b3b",
+            hover_color="#962d2d",
+            state="disabled",
+            command=self._dl_stop_download,
+        )
+        self.btn_dl_stop.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            dl_act_row,
+            text="Bersihkan Log",
+            height=34,
+            width=110,
+            font=self.font_body,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray85"),
+            command=self._dl_clear_log,
+        ).pack(side="right")
+
+        self.dl_progress = ctk.CTkProgressBar(card_dl_log, mode="indeterminate", height=6)
+        self.dl_progress.grid(row=1, column=0, padx=16, pady=(0, 4), sticky="ew")
+        self.dl_progress.set(0)
+
+        ctk.CTkLabel(
+            card_dl_log,
+            textvariable=self.dl_status_var,
+            font=self.font_small,
+            text_color=("gray35", "gray70"),
+            anchor="w",
+        ).grid(row=2, column=0, padx=16, pady=(0, 4), sticky="w")
+
+        self.dl_log_text = ctk.CTkTextbox(
+            card_dl_log,
+            font=self.font_mono,
+            corner_radius=8,
+            state="disabled",
+        )
+        self.dl_log_text.grid(row=3, column=0, padx=14, pady=(0, 14), sticky="nsew")
+        self.dl_log_text.tag_config("ERROR", foreground="#ff6b6b")
+        self.dl_log_text.tag_config("SUCCESS", foreground="#51cf66")
+        self.dl_log_text.tag_config("WARNING", foreground="#fcc419")
 
     # ------------------------------------------------------------------
     # Page 2: Account Settings (.env)
@@ -2300,6 +2645,19 @@ class RDMGuiApp(ctk.CTk):
         elif key == "nilai_multi_kelas":
             self.nilai_mode_var.set("Semua (Sumatif & SAS)")
 
+        is_nilai_multi = (
+            (data.get("mode") or "").strip().lower() == "guru_multi"
+            or key == "nilai_multi_kelas"
+            or bool(form_nilai_mode)
+        )
+        if hasattr(self, "bobot_row") and hasattr(self, "mode_row"):
+            if is_nilai_multi:
+                self.bobot_row.grid()
+                self.mode_row.grid()
+            else:
+                self.bobot_row.grid_remove()
+                self.mode_row.grid_remove()
+
         if not self.data_file_var.get().strip():
             for ext in (".xlsx", ".csv"):
                 candidate = DATA_DIR / f"{key}{ext}"
@@ -2321,6 +2679,80 @@ class RDMGuiApp(ctk.CTk):
         )
         if filepath:
             self.data_file_var.set(filepath)
+
+    def _preview_data_file(self):
+        filepath = self.data_file_var.get().strip()
+        if not filepath or not Path(filepath).exists():
+            messagebox.showwarning("File Tidak Ada", "Pilih file Excel/CSV terlebih dahulu.")
+            return
+        try:
+            data = rdm_main.load_data(filepath)
+        except Exception as exc:
+            messagebox.showerror("Gagal Membaca File", f"Tidak dapat membaca file:\n{exc}")
+            return
+
+        if not data:
+            messagebox.showinfo("Data Kosong", "File tidak berisi baris data.")
+            return
+
+        form_key = self.form_display_to_key.get(self.selected_form_var.get())
+        form_def = None
+        if form_key and form_key in self.forms_map:
+            form_def = rdm_main.FormDefinition(form_key, self.forms_map[form_key])
+
+        cols = list(data[0].keys())
+        win = ctk.CTkToplevel(self)
+        win.title(f"Preview Data — {Path(filepath).name}")
+        win.geometry("860x520")
+        win.transient(self)
+        win.grab_set()
+
+        summary_lines = [f"Total baris: {len(data)}   •   Total kolom: {len(cols)}"]
+        if form_def:
+            missing_req = [
+                req for req in form_def.get_required_fields()
+                if rdm_main.resolve_field_value(data[0], req) is None
+            ]
+            if missing_req:
+                summary_lines.append(f"⚠ Kolom wajib belum terdeteksi di baris 1: {', '.join(missing_req)}")
+            else:
+                summary_lines.append("✓ Semua kolom wajib terdeteksi.")
+
+        ctk.CTkLabel(
+            win, text="\n".join(summary_lines), font=self.font_body_bold, justify="left"
+        ).pack(anchor="w", padx=16, pady=(14, 8))
+
+        box = ctk.CTkTextbox(win, font=self.font_mono, wrap="none")
+        box.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+
+        show_cols = cols[:8]
+        header_line = " | ".join(str(c)[:18].ljust(18) for c in show_cols)
+        if len(cols) > 8:
+            header_line += f" | (+{len(cols) - 8} kolom)"
+        box.insert("end", header_line + "\n" + ("-" * len(header_line)) + "\n")
+        for idx, row in enumerate(data[:15], start=1):
+            vals = [str(row.get(c, "") if row.get(c, "") is not None else "")[:18].ljust(18) for c in show_cols]
+            box.insert("end", f"{idx:02d}. " + " | ".join(vals) + "\n")
+        if len(data) > 15:
+            box.insert("end", f"\n... dan {len(data) - 15} baris lainnya.\n")
+        box.configure(state="disabled")
+
+        ctk.CTkButton(win, text="Tutup", width=100, command=win.destroy).pack(pady=(0, 12))
+
+    def _save_log(self):
+        content = self.log_text.get("1.0", "end").strip()
+        if not content:
+            messagebox.showinfo("Log Kosong", "Belum ada isi log untuk disimpan.")
+            return
+        filepath = filedialog.asksaveasfilename(
+            title="Simpan Log & Laporan Eksekusi",
+            defaultextension=".txt",
+            initialfile=f"rdm_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+            filetypes=[("Text Log", "*.txt"), ("All Files", "*.*")],
+        )
+        if filepath:
+            Path(filepath).write_text(content + "\n", encoding="utf-8")
+            self.status_var.set(f"Log tersimpan ke {Path(filepath).name}")
 
     def _start_generate_template(self):
         if self.is_running:
@@ -2437,6 +2869,241 @@ class RDMGuiApp(ctk.CTk):
         except Exception as exc:
             self.log_queue.put(("legger_err", str(exc), None))
 
+    # ------------------------------------------------------------------
+    # Pusat Download Handlers & Workers
+    # ------------------------------------------------------------------
+    def _dl_browse_output_dir(self):
+        current = self.dl_output_dir_var.get().strip() or str(DATA_DIR)
+        chosen = filedialog.askdirectory(title="Pilih Folder Tujuan Simpan", initialdir=current)
+        if chosen:
+            self.dl_output_dir_var.set(chosen)
+
+    def _dl_open_output_dir(self):
+        target = Path(self.dl_output_dir_var.get().strip() or str(DATA_DIR))
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(target))
+        except Exception as exc:
+            messagebox.showerror("Gagal Membuka Folder", str(exc))
+
+    def _dl_set_all_docs(self, checked: bool):
+        for var in self.dl_doc_vars.values():
+            var.set(checked)
+
+    def _dl_set_all_classes(self, checked: bool):
+        for var in self.dl_class_vars.values():
+            var.set(checked)
+
+    def _dl_on_scope_change(self):
+        scope = self.dl_scope_var.get()
+        if scope == "selected":
+            self.dl_cls_tools.grid()
+            if not self.dl_classes_data:
+                self._dl_render_classes()
+        else:
+            self.dl_cls_tools.grid_remove()
+            self._dl_render_classes()
+
+    def _dl_render_classes(self):
+        for child in self.dl_classes_scroll.winfo_children():
+            child.destroy()
+
+        if self.dl_scope_var.get() == "all":
+            ctk.CTkLabel(
+                self.dl_classes_scroll,
+                text="Mode 'Semua Kelas' aktif — klik 'Ambil Daftar Kelas' jika ingin memilih kelas tertentu.",
+                font=self.font_small,
+                text_color=("gray45", "gray60"),
+            ).grid(row=0, column=0, columnspan=4, padx=8, pady=12, sticky="w")
+            return
+
+        if not self.dl_classes_data:
+            ctk.CTkLabel(
+                self.dl_classes_scroll,
+                text="Belum ada daftar kelas. Klik '↻ Ambil Daftar Kelas' untuk memuat kelas dari RDM.",
+                font=self.font_small,
+                text_color=("gray45", "gray60"),
+            ).grid(row=0, column=0, columnspan=4, padx=8, pady=12, sticky="w")
+            return
+
+        self.dl_class_vars.clear()
+        for idx, cls_item in enumerate(self.dl_classes_data):
+            kid = str(cls_item["kelas_id"])
+            nama = cls_item.get("nama_kelas", f"Kelas {kid}")
+            var = tk.BooleanVar(value=True)
+            self.dl_class_vars[kid] = var
+            r_idx = idx // 4
+            c_idx = idx % 4
+            ctk.CTkCheckBox(
+                self.dl_classes_scroll,
+                text=nama,
+                variable=var,
+                font=self.font_body,
+            ).grid(row=r_idx, column=c_idx, padx=8, pady=4, sticky="w")
+
+    def _dl_clear_log(self):
+        self.dl_log_text.configure(state="normal")
+        self.dl_log_text.delete("1.0", "end")
+        self.dl_log_text.configure(state="disabled")
+
+    def _dl_append_log(self, message: str, tag: str = "INFO"):
+        upper = message.upper()
+        if "[ERROR]" in upper or "[FAILED]" in upper or "✗" in message or "GAGAL" in upper:
+            tag = "ERROR"
+        elif "[SUCCESS]" in upper or "✓" in message or "TERSIMPAN:" in upper:
+            tag = "SUCCESS"
+        elif "[WARNING]" in upper or "⚠" in message or "DILEWATI" in upper:
+            tag = "WARNING"
+
+        self.dl_log_text.configure(state="normal")
+        if tag != "INFO":
+            self.dl_log_text.insert("end", message + "\n", tag)
+        else:
+            self.dl_log_text.insert("end", message + "\n")
+        self.dl_log_text.see("end")
+        self.dl_log_text.configure(state="disabled")
+
+    def _dl_start_fetch_classes(self):
+        if self.is_running or self.dl_is_running:
+            messagebox.showwarning("Sedang Berjalan", "Tunggu proses yang sedang berjalan selesai terlebih dahulu.")
+            return
+
+        login_url = self.env_login_url.get().strip()
+        username = self.env_username.get().strip()
+        password = self.env_password.get().strip()
+        if not login_url or not username or not password:
+            messagebox.showerror(
+                "Akun Belum Diisi",
+                "Isi Login URL, Username, dan Password di menu 'Pengaturan Akun' terlebih dahulu.",
+            )
+            self._show_page("settings")
+            return
+
+        rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
+        self.btn_dl_fetch_classes.configure(state="disabled", text="⏳ Memuat...")
+        self.dl_progress.start()
+        self.dl_status_var.set("Login ke RDM dan mengambil daftar kelas...")
+        self._dl_append_log(f"[INFO] Mengambil daftar kelas dari RDM untuk akun {username}...")
+
+        threading.Thread(
+            target=self._dl_fetch_classes_worker,
+            args=(login_url, username, password, self.dl_headless_var.get()),
+            daemon=True,
+        ).start()
+
+    def _dl_fetch_classes_worker(self, login_url: str, username: str, password: str, headless: bool):
+        try:
+            classes = asyncio.run(
+                rdm_main.fetch_rdm_classes(
+                    login_url=login_url,
+                    username=username,
+                    password=password,
+                    headless=headless,
+                )
+            )
+            self.log_queue.put(("dl_fetch_ok", classes, None))
+        except Exception as exc:
+            self.log_queue.put(("dl_fetch_err", str(exc), None))
+
+    def _dl_start_download(self):
+        if self.is_running or self.dl_is_running:
+            messagebox.showwarning("Sedang Berjalan", "Tunggu proses yang sedang berjalan selesai terlebih dahulu.")
+            return
+
+        login_url = self.env_login_url.get().strip()
+        username = self.env_username.get().strip()
+        password = self.env_password.get().strip()
+        if not login_url or not username or not password:
+            messagebox.showerror(
+                "Akun Belum Diisi",
+                "Isi Login URL, Username, dan Password di menu 'Pengaturan Akun' terlebih dahulu.",
+            )
+            self._show_page("settings")
+            return
+
+        doc_types = [k for k, v in self.dl_doc_vars.items() if v.get()]
+        if not doc_types:
+            messagebox.showwarning("Dokumen Belum Dipilih", "Centang minimal satu jenis dokumen untuk diunduh.")
+            return
+
+        selected_classes: Optional[List[Dict[str, Any]]] = None
+        if self.dl_scope_var.get() == "selected":
+            if not self.dl_classes_data:
+                messagebox.showwarning(
+                    "Daftar Kelas Kosong",
+                    "Klik '↻ Ambil Daftar Kelas' terlebih dahulu atau ubah ke mode 'Semua Kelas'.",
+                )
+                return
+            chosen_ids = {kid for kid, var in self.dl_class_vars.items() if var.get()}
+            if not chosen_ids:
+                messagebox.showwarning("Kelas Belum Dipilih", "Centang minimal satu kelas yang akan diunduh.")
+                return
+            selected_classes = [c for c in self.dl_classes_data if str(c["kelas_id"]) in chosen_ids]
+
+        out_dir_str = self.dl_output_dir_var.get().strip() or str(DATA_DIR / "Download_RDM")
+        out_dir = Path(out_dir_str)
+        folder_struct = "class" if self.dl_folder_struct_var.get() == "Per Kelas" else "doc_type"
+        headless = self.dl_headless_var.get()
+
+        rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
+        self.dl_is_running = True
+        self.dl_cancel_event.clear()
+        self.btn_dl_start.configure(state="disabled", text="⏳ Mengunduh...")
+        self.btn_dl_stop.configure(state="normal")
+        self.btn_dl_fetch_classes.configure(state="disabled")
+        self.dl_progress.start()
+        self.dl_status_var.set("Memulai proses pengunduhan dari RDM...")
+        self._dl_append_log(
+            f"[INFO] Memulai download ({', '.join(doc_types)}) ke folder: {out_dir}"
+        )
+
+        threading.Thread(
+            target=self._dl_download_worker,
+            args=(login_url, username, password, out_dir, doc_types, selected_classes, folder_struct, headless),
+            daemon=True,
+        ).start()
+
+    def _dl_stop_download(self):
+        if not self.dl_is_running:
+            return
+        self.dl_cancel_event.set()
+        self.btn_dl_stop.configure(state="disabled")
+        self.dl_status_var.set("Membatalkan proses download...")
+        self._dl_append_log("[WARNING] Permintaan pembatalan dikirim. Menunggu langkah saat ini berhenti...", "WARNING")
+
+    def _dl_download_worker(
+        self,
+        login_url: str,
+        username: str,
+        password: str,
+        output_dir: Path,
+        doc_types: List[str],
+        selected_classes: Optional[List[Dict[str, Any]]],
+        folder_structure: str,
+        headless: bool,
+    ):
+        def _on_prog(idx: int, total: int, msg: str):
+            self.log_queue.put(("dl_progress", msg, None))
+
+        try:
+            res = asyncio.run(
+                rdm_main.download_cetak_rapor_from_rdm(
+                    login_url=login_url,
+                    username=username,
+                    password=password,
+                    output_dir=output_dir,
+                    doc_types=doc_types,
+                    selected_classes=selected_classes,
+                    folder_structure=folder_structure,
+                    headless=headless,
+                    cancel_event=self.dl_cancel_event,
+                    on_progress=_on_prog,
+                )
+            )
+            self.log_queue.put(("dl_ok", res, None))
+        except Exception as exc:
+            self.log_queue.put(("dl_err", str(exc), None))
+
     def _clear_log(self):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
@@ -2465,6 +3132,8 @@ class RDMGuiApp(ctk.CTk):
         required = form_def.get_required_fields()
         missing_count = 0
         warnings: List[str] = []
+        seen_keys = set()
+        is_multi = getattr(form_def, "mode", "standard") == "guru_multi"
 
         for i, row in enumerate(data):
             for req in required:
@@ -2472,6 +3141,42 @@ class RDMGuiApp(ctk.CTk):
                 if val is None or str(val).strip() == "":
                     warnings.append(f"[WARNING] Baris {i + 1}: Kolom wajib '{req}' kosong atau tidak ditemukan")
                     missing_count += 1
+
+            # Check numeric range rules defined in form fields
+            for fname, fmeta in form_def.fields.items():
+                vrules = fmeta.get("validation") if isinstance(fmeta, dict) else None
+                if not isinstance(vrules, dict):
+                    continue
+                val = rdm_main.resolve_field_value(row, fname)
+                if val is None or str(val).strip() == "":
+                    continue
+                try:
+                    num = float(str(val).replace(",", ".").strip())
+                    if "min" in vrules and num < float(vrules["min"]):
+                        warnings.append(f"[WARNING] Baris {i + 1}: '{fname}' ({num}) di bawah batas minimum ({vrules['min']})")
+                        missing_count += 1
+                    if "max" in vrules and num > float(vrules["max"]):
+                        warnings.append(f"[WARNING] Baris {i + 1}: '{fname}' ({num}) melebihi batas maksimum ({vrules['max']})")
+                        missing_count += 1
+                except ValueError:
+                    warnings.append(f"[WARNING] Baris {i + 1}: '{fname}' ({val}) bukan angka valid")
+                    missing_count += 1
+
+            # Duplicate NISN check
+            nisn_val = rdm_main.resolve_field_value(row, "nisn")
+            if nisn_val is not None and str(nisn_val).strip() != "":
+                nisn_key = rdm_main._clean_id(nisn_val)
+                if is_multi:
+                    kelas_v = str(rdm_main.resolve_field_value(row, "kelas") or "").strip().lower()
+                    mapel_v = str(rdm_main.resolve_field_value(row, "mapel") or "").strip().lower()
+                    tp_v = str(rdm_main.resolve_field_value(row, "tp_ke") or "").strip().lower()
+                    dup_key = (nisn_key, kelas_v, mapel_v, tp_v)
+                else:
+                    dup_key = nisn_key
+                if dup_key in seen_keys:
+                    warnings.append(f"[WARNING] Baris {i + 1}: Duplikasi data NISN '{nisn_key}'")
+                else:
+                    seen_keys.add(dup_key)
 
         return missing_count, warnings
 
@@ -2522,7 +3227,7 @@ class RDMGuiApp(ctk.CTk):
             self.btn_close_browser.configure(state="disabled")
 
     def _start_automation(self, dry_run: bool):
-        if self.is_running:
+        if self.is_running or self.dl_is_running:
             messagebox.showwarning("Sedang Berjalan", "Proses otomatisasi masih berjalan.")
             return
 
@@ -2831,12 +3536,21 @@ class RDMGuiApp(ctk.CTk):
             self.walas_var.set("")
             self.walas_badge.pack_forget()
 
-        # Store instansi data for UI/UX team to render
-        # TODO (UI/UX Team): Design & render Instansi Badge in top header
-        # Suggested fields: instansi.get('nama_sekolah'), instansi.get('npsn'),
-        # instansi.get('domain'), instansi.get('status'), instansi.get('jenjang'),
-        # instansi.get('alamat')
         self.instansi_data = instansi or {}
+        inst_label = (
+            self.instansi_data.get("nama_sekolah")
+            or self.instansi_data.get("domain")
+            or self.instansi_data.get("npsn")
+            or ""
+        ).strip()
+        if inst_label:
+            if len(inst_label) > 28:
+                inst_label = inst_label[:26] + "…"
+            self.instansi_var.set(f"🏛 {inst_label}")
+            self.instansi_badge.pack(side="left", padx=(8, 0))
+        else:
+            self.instansi_var.set("")
+            self.instansi_badge.pack_forget()
 
     # ------------------------------------------------------------------
     # Profile Page Helpers
@@ -3058,6 +3772,72 @@ class RDMGuiApp(ctk.CTk):
                     self._append_log(f"[ERROR] Gagal Auto Legger: {payload}", "ERROR")
                     self.status_var.set("Gagal mengunduh Legger RDM.")
                     messagebox.showerror("Gagal Auto Legger", str(payload))
+                elif kind == "dl_fetch_ok":
+                    self.dl_progress.stop()
+                    self.dl_progress.set(1)
+                    self.btn_dl_fetch_classes.configure(state="normal", text="↻ Ambil Daftar Kelas")
+                    self.dl_classes_data = payload or []
+                    self.dl_scope_var.set("selected")
+                    self.dl_cls_tools.grid()
+                    self._dl_render_classes()
+                    cnt_cls = len(self.dl_classes_data)
+                    self._dl_append_log(f"[SUCCESS] Berhasil memuat {cnt_cls} kelas dari RDM.", "SUCCESS")
+                    self.dl_status_var.set(f"Siap: {cnt_cls} kelas ditemukan.")
+                elif kind == "dl_fetch_err":
+                    self.dl_progress.stop()
+                    self.dl_progress.set(0)
+                    self.btn_dl_fetch_classes.configure(state="normal", text="↻ Ambil Daftar Kelas")
+                    self._dl_append_log(f"[ERROR] Gagal mengambil daftar kelas: {payload}", "ERROR")
+                    self.dl_status_var.set("Gagal mengambil daftar kelas.")
+                    messagebox.showerror("Gagal Memuat Kelas", str(payload))
+                elif kind == "dl_progress":
+                    self.dl_status_var.set(payload)
+                    self._dl_append_log(f"[INFO] {payload}")
+                elif kind == "dl_ok":
+                    self.dl_is_running = False
+                    self.dl_progress.stop()
+                    self.dl_progress.set(1)
+                    self.btn_dl_start.configure(state="normal", text="▶  Mulai Download")
+                    self.btn_dl_stop.configure(state="disabled")
+                    self.btn_dl_fetch_classes.configure(state="normal")
+                    files = payload.get("files", [])
+                    total_files = payload.get("total_files", len(files))
+                    cls_done = payload.get("classes_processed", 0)
+                    cancelled = payload.get("cancelled", False)
+                    out_dir = payload.get("output_dir", "")
+                    if cancelled:
+                        self._dl_append_log(
+                            f"[WARNING] Download dibatalkan. {total_files} file sempat tersimpan di {out_dir}.",
+                            "WARNING",
+                        )
+                        self.dl_status_var.set(f"Dibatalkan ({total_files} file tersimpan).")
+                    else:
+                        self._dl_append_log(
+                            f"[SUCCESS] Download selesai! {total_files} file dari {cls_done} kelas tersimpan di {out_dir}.",
+                            "SUCCESS",
+                        )
+                        self.dl_status_var.set(f"Selesai: {total_files} file tersimpan.")
+                        open_now = messagebox.askyesno(
+                            "Download Selesai",
+                            f"Berhasil mengunduh {total_files} file dari {cls_done} kelas!\n\n"
+                            f"Lokasi: {out_dir}\n\n"
+                            "Buka folder hasil download sekarang?",
+                        )
+                        if open_now and out_dir:
+                            try:
+                                os.startfile(out_dir)
+                            except Exception:
+                                pass
+                elif kind == "dl_err":
+                    self.dl_is_running = False
+                    self.dl_progress.stop()
+                    self.dl_progress.set(0)
+                    self.btn_dl_start.configure(state="normal", text="▶  Mulai Download")
+                    self.btn_dl_stop.configure(state="disabled")
+                    self.btn_dl_fetch_classes.configure(state="normal")
+                    self._dl_append_log(f"[ERROR] Gagal Download: {payload}", "ERROR")
+                    self.dl_status_var.set("Proses download gagal.")
+                    messagebox.showerror("Gagal Download", str(payload))
                 elif kind == "login_ok":
                     self.login_progress.stop()
                     self.login_progress.set(1)
