@@ -41,10 +41,14 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean RDM_Auto_Filler.spec
 
-      - name: Verify executable
+      - name: Verify and package executable
         run: |
-          ls -la dist/
-          dist\RDM_Auto_Filler.exe --version || echo "GUI app - no CLI version flag"
+          Get-ChildItem dist
+          if (-not (Test-Path "dist/RDM_Auto_Filler/RDM_Auto_Filler.exe")) {
+            throw "RDM_Auto_Filler.exe not found in dist/RDM_Auto_Filler/"
+          }
+          Compress-Archive -Path "dist/RDM_Auto_Filler/*" -DestinationPath "dist/RDM_Auto_Filler.zip" -Force
+          Get-ChildItem dist/RDM_Auto_Filler.zip
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -58,11 +62,11 @@ jobs:
             **Perubahan:** Lihat [changelog](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md) atau commit history.
             
             **Download:**
-            - `RDM_Auto_Filler.exe` - Windows executable (standalone)
+            - `RDM_Auto_Filler.zip` - Ekstrak lalu jalankan `RDM_Auto_Filler.exe`
             
             **Cara pakai:**
-            1. Download `RDM_Auto_Filler.exe`
-            2. Jalankan (double-click)
+            1. Download & ekstrak `RDM_Auto_Filler.zip`
+            2. Jalankan `RDM_Auto_Filler.exe` (double-click)
             3. Isi pengaturan akun RDM di menu "Pengaturan Akun"
             4. Pilih formulir & file data
             5. Klik "Mulai Otomatisasi"
@@ -71,12 +75,12 @@ jobs:
           draft: false
           prerelease: false
           files: |
-            dist/RDM_Auto_Filler.exe
+            dist/RDM_Auto_Filler.zip
 
       - name: Upload artifact (for manual trigger)
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: RDM_Auto_Filler.exe
-          path: dist/RDM_Auto_Filler.exe
+          name: RDM_Auto_Filler
+          path: dist/RDM_Auto_Filler.zip
           retention-days: 30
