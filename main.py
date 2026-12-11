@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.9"
+__version__ = "1.0.10"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -2196,7 +2196,7 @@ async def download_cetak_rapor_from_rdm(
         if on_progress:
             on_progress(0, total_classes, f"Memulai pengunduhan untuk {total_classes} kelas...")
 
-        sels = page.locator("select")
+        sels = page.locator('select:not([name$="_length"])')
 
         for idx_c, cls_info in enumerate(classes_to_process, start=1):
             if cancel_event and cancel_event.is_set():
@@ -2237,23 +2237,33 @@ async def download_cetak_rapor_from_rdm(
                     on_progress(idx_c, total_classes, f"Gagal memilih kelas {nama_kelas} ({e})")
                 continue
 
-            # Wait for student table to load
+            # Wait for student table AJAX to load (avoid breaking early on initial "No data" row)
+            await asyncio.sleep(0.4)
             student_count = 0
-            for _ in range(40):
+            for attempt in range(40):
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
                 res_count = await page.evaluate(
                     """() => {
+                        const proc = document.querySelector('.dataTables_processing');
+                        if (proc && proc.offsetParent !== null && getComputedStyle(proc).display !== 'none') return -1;
                         const table = document.querySelector('table.dataTable, table');
                         if (!table) return -1;
                         const rows = table.querySelectorAll('tbody tr');
                         if (rows.length === 0) return -1;
-                        if (rows.length === 1 && (rows[0].innerText || '').toLowerCase().includes('no data')) return 0;
+                        if (rows.length === 1) {
+                            const emptyCell = rows[0].querySelector('.dataTables_empty');
+                            const txt = (rows[0].innerText || '').toLowerCase();
+                            if (emptyCell || txt.includes('no data') || txt.includes('tidak ada data')) return 0;
+                        }
                         return rows.length;
                     }"""
                 )
-                if res_count >= 0:
+                if res_count > 0:
                     student_count = res_count
+                    break
+                if res_count == 0 and attempt >= 12:
+                    student_count = 0
                     break
                 await asyncio.sleep(0.3)
 
