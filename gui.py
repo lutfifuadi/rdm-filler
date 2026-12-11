@@ -1309,18 +1309,21 @@ class RDMGuiApp(ctk.CTk):
         ctk.CTkLabel(card_src, text="Jenis Formulir", width=110, anchor="w", font=self.font_body).grid(
             row=1, column=0, padx=(16, 8), pady=6, sticky="w"
         )
+        form_row = ctk.CTkFrame(card_src, fg_color="transparent")
+        form_row.grid(row=1, column=1, padx=(0, 8), pady=6, sticky="ew")
+
         self.form_menu = ModernDropdown(
-            card_src,
+            form_row,
             variable=self.selected_form_var,
             values=["Memuat..."],
             font=self.font_body_bold,
             dropdown_font=self.font_body,
             command=self._on_form_selected,
         )
-        self.form_menu.grid(row=1, column=1, padx=(0, 8), pady=6, sticky="ew")
+        self.form_menu.pack(side="left", fill="x", expand=True)
 
         ctk.CTkButton(
-            card_src,
+            form_row,
             text="↻ Muat Ulang",
             width=116,
             height=38,
@@ -1330,7 +1333,7 @@ class RDMGuiApp(ctk.CTk):
             hover_color=("gray65", "gray36"),
             text_color=("gray10", "gray95"),
             command=self._load_forms,
-        ).grid(row=1, column=2, padx=(0, 16), pady=6)
+        ).pack(side="left", padx=(8, 0))
 
         ctk.CTkLabel(
             card_src,
