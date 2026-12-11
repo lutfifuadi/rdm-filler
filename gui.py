@@ -2512,6 +2512,18 @@ class RDMGuiApp(ctk.CTk):
                 latest_version = data.get('tag_name', '').lstrip('v')
                 html_url = data.get('html_url', '')
                 body = data.get('body', '')
+                assets = data.get('assets', [])
+
+            asset_url = ""
+            asset_name = ""
+            asset_size = 0
+            for asset in assets:
+                name = str(asset.get("name", ""))
+                if name.lower().endswith(".zip"):
+                    asset_url = asset.get("browser_download_url", "")
+                    asset_name = name
+                    asset_size = int(asset.get("size", 0) or 0)
+                    break
                 
             current_version = rdm_main.__version__
             
@@ -2521,6 +2533,9 @@ class RDMGuiApp(ctk.CTk):
                     "latest": latest_version,
                     "url": html_url,
                     "changelog": body[:500] if body else "",
+                    "asset_url": asset_url,
+                    "asset_name": asset_name,
+                    "asset_size": asset_size,
                 }, None))
             else:
                 self.log_queue.put(("update_none", f"Anda sudah menggunakan versi terbaru (v{current_version}).", None))
@@ -2549,6 +2564,110 @@ class RDMGuiApp(ctk.CTk):
             if a != b:
                 return a > b
         return len(p1) > len(p2)
+
+    def _start_auto_update(self, payload: dict):
+        """Download and apply release update in the background."""
+        self.btn_update_check.configure(state="disabled", text="⏳ Mengunduh...")
+        self.status_var.set(f"⏳ Mengunduh update v{payload.get('latest', '')}...")
+        self._append_log(f"[INFO] Mengunduh {payload.get('asset_name', 'update.zip')}...")
+
+        threading.Thread(
+            target=self._auto_update_worker,
+            args=(payload,),
+            daemon=True,
+        ).start()
+
+    def _auto_update_worker(self, payload: dict):
+        """Download zip release, extract to temp, and write Windows self-updater script."""
+        import shutil
+        import tempfile
+        import urllib.request
+        import zipfile
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="rdm_update_"))
+        try:
+            asset_url = payload["asset_url"]
+            asset_name = payload.get("asset_name") or "RDM_Auto_Filler.zip"
+            zip_path = temp_dir / asset_name
+            extract_dir = temp_dir / "extracted"
+
+            headers = {"User-Agent": "RDM-Auto-Filler"}
+            env_values = dotenv_values(ENV_FILE) if ENV_FILE.exists() else {}
+            github_token = (env_values.get("GITHUB_TOKEN") or "").strip()
+            if github_token:
+                headers["Authorization"] = f"Bearer {github_token}"
+
+            req = urllib.request.Request(asset_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                total = int(resp.headers.get("Content-Length") or payload.get("asset_size") or 0)
+                downloaded = 0
+                last_pct = -5
+                with open(zip_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            pct = int(downloaded * 100 / total)
+                            if pct >= last_pct + 5 or pct == 100:
+                                last_pct = pct
+                                mb_done = downloaded / (1024 * 1024)
+                                mb_total = total / (1024 * 1024)
+                                self.log_queue.put((
+                                    "update_progress",
+                                    f"⏳ Mengunduh update... {pct}% ({mb_done:.1f}/{mb_total:.1f} MB)",
+                                    pct,
+                                ))
+
+            self.log_queue.put(("update_progress", "📦 Mengekstrak file update...", None))
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(extract_dir)
+
+            # Locate folder containing RDM_Auto_Filler.exe
+            exe_name = Path(sys.executable).name
+            source_dir = None
+            if (extract_dir / exe_name).exists():
+                source_dir = extract_dir
+            else:
+                for p in extract_dir.rglob(exe_name):
+                    source_dir = p.parent
+                    break
+
+            if not source_dir or not source_dir.exists():
+                raise FileNotFoundError(f"{exe_name} tidak ditemukan di dalam arsip update.")
+
+            # Never overwrite local .env
+            bundled_env = source_dir / ".env"
+            if bundled_env.exists():
+                bundled_env.unlink()
+
+            bat_path = temp_dir / "apply_update.bat"
+            bat_content = (
+                "@echo off\n"
+                "setlocal\n"
+                f'set "PID={os.getpid()}"\n'
+                f'set "SRC={source_dir}"\n'
+                f'set "DST={BASE_DIR}"\n'
+                f'set "EXE={sys.executable}"\n'
+                ":wait_loop\n"
+                'tasklist /FI "PID eq %PID%" 2>NUL | find "%PID%" >NUL\n'
+                "if not errorlevel 1 (\n"
+                "    timeout /t 1 /nobreak >NUL\n"
+                "    goto wait_loop\n"
+                ")\n"
+                'robocopy "%SRC%" "%DST%" /E /IS /IT /R:5 /W:1 /XF .env >NUL\n'
+                'start "" "%EXE%"\n'
+                f'rmdir /S /Q "{temp_dir}" >NUL 2>&1\n'
+            )
+            bat_path.write_text(bat_content, encoding="utf-8")
+
+            self.log_queue.put(("update_ready_to_apply", str(bat_path), None))
+        except Exception as exc:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            self.log_queue.put(("update_error", f"Gagal mengunduh update: {exc}", None))
+            self.log_queue.put(("update_check_done", None, None))
 
     def _login_check_worker(self, login_url: str, username: str, password: str):
         try:
@@ -3951,10 +4070,33 @@ class RDMGuiApp(ctk.CTk):
                     msg = f"Versi baru tersedia: v{payload['latest']}\nVersi saat ini: v{payload['current']}"
                     if payload.get('changelog'):
                         msg += f"\n\nPerubahan:\n{payload['changelog']}"
-                    msg += f"\n\nBuka halaman release?"
-                    if messagebox.askyesno("Update Tersedia", msg):
-                        import webbrowser
-                        webbrowser.open(payload['url'])
+                    can_auto_update = (
+                        getattr(sys, "frozen", False)
+                        and sys.platform == "win32"
+                        and bool(payload.get("asset_url"))
+                    )
+                    if can_auto_update:
+                        msg += "\n\nDownload dan update otomatis sekarang?"
+                        if messagebox.askyesno("Update Tersedia", msg):
+                            self._start_auto_update(payload)
+                    else:
+                        msg += "\n\nBuka halaman release?"
+                        if messagebox.askyesno("Update Tersedia", msg):
+                            import webbrowser
+                            webbrowser.open(payload['url'])
+                elif kind == "update_progress":
+                    self.status_var.set(payload)
+                    if extra is not None:
+                        self.btn_update_check.configure(state="disabled", text=f"⏳ {extra}%")
+                    else:
+                        self.btn_update_check.configure(state="disabled", text="⏳ Memasang...")
+                elif kind == "update_ready_to_apply":
+                    import subprocess
+                    self.status_var.set("🚀 Memasang update & restart aplikasi...")
+                    self._append_log("[INFO] Update siap dipasang. Aplikasi akan restart otomatis...", "SUCCESS")
+                    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                    subprocess.Popen(["cmd", "/c", payload], creationflags=creation_flags)
+                    self.after(200, self._on_close)
                 elif kind == "update_none":
                     self.status_var.set(payload)
                     self._append_log(f"[INFO] {payload}", "SUCCESS")
