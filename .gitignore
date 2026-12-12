@@ -32,6 +32,7 @@ ENV/
 .env
 .env.local
 .env.*.local
+.rdm_profile_cache.json
 
 # IDE
 .vscode/

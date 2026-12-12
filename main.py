@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.10"
+__version__ = "1.0.11"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -1147,6 +1147,15 @@ async def fetch_rdm_classes(login_url: str, username: str, password: str) -> Lis
     try:
         browser = await _launch_headless_browser(pw)
         page = await browser.new_page()
+
+        # Skip heavy visual assets during account verification (keep stylesheets/scripts for accurate DOM & visibility)
+        async def _abort_heavy_assets(route):
+            if route.request.resource_type in ("image", "media", "font"):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await page.route("**/*", _abort_heavy_assets)
         school_hint = await _login_headless_page(page, login_url, username, password)
         
         # Determine the correct cetakrapor URL
@@ -1351,14 +1360,25 @@ async def _login_headless_page(page, login_url: str, username: str, password: st
     
     await page.click(SEL_LOGIN_BTN)
 
-    for _ in range(30):
-        err_loc = page.locator(".alert-danger, .swal2-error")
+    combined_sel = f"{SEL_DASHBOARD}, .c-header, .c-sidebar, .alert-danger, .swal2-error"
+    err_loc = page.locator(".alert-danger, .swal2-error")
+    dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
+
+    deadline = asyncio.get_running_loop().time() + 12.0
+    while asyncio.get_running_loop().time() < deadline:
+        remaining_ms = max(500, int((deadline - asyncio.get_running_loop().time()) * 1000))
+        try:
+            await page.wait_for_selector(combined_sel, state="visible", timeout=remaining_ms)
+        except Exception as exc:
+            # Retry briefly if navigation destroyed execution context; otherwise break on timeout
+            if "Execution context was destroyed" in str(exc):
+                await asyncio.sleep(0.1)
+                continue
         if await err_loc.count() > 0 and await err_loc.first.is_visible():
             raise ValueError("Username atau password salah.")
-        dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
         if await dash_loc.count() > 0 and await dash_loc.first.is_visible():
             return school_hint
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(0.1)
     raise TimeoutError("Login timeout — periksa URL RDM atau koneksi server.")
 
 
@@ -1397,6 +1417,15 @@ async def verify_login(login_url: str, username: str, password: str) -> Dict[str
     try:
         browser = await _launch_headless_browser(pw)
         page = await browser.new_page()
+
+        # Skip heavy visual assets during account verification (keep stylesheets/scripts for accurate DOM & visibility)
+        async def _abort_heavy_assets(route):
+            if route.request.resource_type in ("image", "media", "font"):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await page.route("**/*", _abort_heavy_assets)
         school_hint = await _login_headless_page(page, login_url, username, password)
         await _ensure_guru_dashboard_ready(page, login_url)
 
@@ -1441,6 +1470,15 @@ async def generate_template_from_rdm(
     try:
         browser = await _launch_headless_browser(pw)
         page = await browser.new_page()
+
+        # Skip heavy visual assets during account verification (keep stylesheets/scripts for accurate DOM & visibility)
+        async def _abort_heavy_assets(route):
+            if route.request.resource_type in ("image", "media", "font"):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        await page.route("**/*", _abort_heavy_assets)
         school_hint = await _login_headless_page(page, login_url, username, password)
         await _ensure_guru_dashboard_ready(page, login_url)
 

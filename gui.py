@@ -6,6 +6,7 @@ Antarmuka grafis modern & ramah pengguna untuk menjalankan otomatisasi RDM tanpa
 
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import queue
@@ -33,6 +34,8 @@ else:
 FORMS_DIR = BASE_DIR / "forms"
 DATA_DIR = BASE_DIR / "data"
 ENV_FILE = BASE_DIR / ".env"
+PROFILE_CACHE_FILE = BASE_DIR / ".rdm_profile_cache.json"
+PROFILE_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -2425,9 +2428,100 @@ class RDMGuiApp(ctk.CTk):
             return False
         return True
 
+    @staticmethod
+    def _credential_cache_key(login_url: str, username: str, password: str) -> str:
+        raw = f"{login_url.strip()}\n{username.strip()}\n{password}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _load_profile_cache(self, login_url: str, username: str, password: str) -> Optional[Dict[str, Any]]:
+        if not PROFILE_CACHE_FILE.exists():
+            return None
+        try:
+            data = json.loads(PROFILE_CACHE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        expected_key = self._credential_cache_key(login_url, username, password)
+        if data.get("cred_hash") != expected_key:
+            return None
+        cached_at = float(data.get("cached_at", 0) or 0)
+        is_stale = (time.time() - cached_at) > PROFILE_CACHE_TTL_SECONDS
+        return {
+            "name": data.get("name", username),
+            "username": data.get("username", username),
+            "subjects": data.get("subjects", []),
+            "walas": data.get("walas"),
+            "classes": data.get("classes", []),
+            "instansi": data.get("instansi", {}),
+            "is_stale": is_stale,
+        }
+
+    def _save_profile_cache(self, login_url: str, username: str, password: str, payload: Dict[str, Any]) -> None:
+        try:
+            cache_data = {
+                "cred_hash": self._credential_cache_key(login_url, username, password),
+                "cached_at": time.time(),
+                "name": payload.get("name", username),
+                "username": payload.get("username", username),
+                "subjects": payload.get("subjects", []),
+                "walas": payload.get("walas"),
+                "classes": payload.get("classes", []),
+                "instansi": payload.get("instansi", {}),
+            }
+            PROFILE_CACHE_FILE.write_text(json.dumps(cache_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    @staticmethod
+    def _clear_profile_cache() -> None:
+        try:
+            if PROFILE_CACHE_FILE.exists():
+                PROFILE_CACHE_FILE.unlink()
+        except Exception:
+            pass
+
+    def _apply_login_profile(self, payload: Dict[str, Any], from_cache: bool = False) -> None:
+        name = payload.get("name", "")
+        uname = payload.get("username", "")
+        subjects = payload.get("subjects", [])
+        walas = payload.get("walas")
+        classes = payload.get("classes", [])
+        instansi = payload.get("instansi", {})
+        self._update_user_badges(name, uname, subjects, walas, instansi)
+        self.profile_name = name
+        self.profile_username = uname
+        self.profile_subjects = subjects
+        self.profile_walas = walas
+        self.profile_classes = classes
+        self._update_profile_display()
+        mapel_info = f" | Mapel: {', '.join(subjects)}" if subjects else ""
+        kelas_names = [c.get("kelas", "") for c in classes if c.get("kelas")]
+        kelas_info = f" | {len(kelas_names)} Kelas Mengajar" if kelas_names else ""
+        walas_info = f" | Wali Kelas: {walas}" if walas else ""
+        instansi_info = f" | {instansi.get('nama_sekolah', instansi.get('domain', ''))}" if instansi else ""
+        cache_note = " (dari cache)" if from_cache else ""
+        self.login_status_var.set(
+            f"✓ Login berhasil{cache_note}! Terhubung sebagai {name} ({uname}){instansi_info}{mapel_info}{kelas_info}{walas_info}."
+        )
+        self.login_status_label.configure(text_color=("#1f6e43", "#51cf66"))
+        self.status_var.set(f"Terhubung sebagai {name}{cache_note}.")
+        self.login_progress.set(1)
+        if getattr(self, "security", None):
+            self.security.create_credential_lock(uname)
+
     def _startup_auth_flow(self):
-        """Auto-login silently if credentials exist, otherwise prompt for login."""
+        """Auto-login from local profile cache if valid, otherwise verify silently or prompt."""
         if self._has_saved_credentials():
+            login_url = self.env_login_url.get().strip()
+            username = self.env_username.get().strip()
+            password = self.env_password.get()
+            cached = self._load_profile_cache(login_url, username, password)
+            if cached:
+                self._apply_login_profile(cached, from_cache=True)
+                if cached.get("is_stale"):
+                    self._start_login_check(silent=True)
+                return
             self._start_login_check(silent=True)
         else:
             self._open_login_prompt()
@@ -3974,35 +4068,20 @@ class RDMGuiApp(ctk.CTk):
                     messagebox.showerror("Gagal Download", str(payload))
                 elif kind == "login_ok":
                     self.login_progress.stop()
-                    self.login_progress.set(1)
                     self.btn_check_login.configure(state="normal", text="🔐 Login & Cek Akun")
+                    self._apply_login_profile(payload, from_cache=False)
+                    self._save_profile_cache(
+                        self.env_login_url.get().strip(),
+                        self.env_username.get().strip(),
+                        self.env_password.get(),
+                        payload,
+                    )
                     name = payload.get("name", "")
                     uname = payload.get("username", "")
                     subjects = payload.get("subjects", [])
                     walas = payload.get("walas")
                     classes = payload.get("classes", [])
                     instansi = payload.get("instansi", {})
-                    self._update_user_badges(name, uname, subjects, walas, instansi)
-                    # Store profile data for Profile page
-                    self.profile_name = name
-                    self.profile_username = uname
-                    self.profile_subjects = subjects
-                    self.profile_walas = walas
-                    self.profile_classes = classes
-                    self._update_profile_display()
-                    mapel_info = f" | Mapel: {', '.join(subjects)}" if subjects else ""
-                    kelas_names = [c.get("kelas", "") for c in classes if c.get("kelas")]
-                    kelas_info = f" | {len(kelas_names)} Kelas Mengajar" if kelas_names else ""
-                    walas_info = f" | Wali Kelas: {walas}" if walas else ""
-                    instansi_info = f" | {instansi.get('nama_sekolah', instansi.get('domain', ''))}" if instansi else ""
-                    self.login_status_var.set(
-                        f"✓ Login berhasil! Terhubung sebagai {name} ({uname}){instansi_info}{mapel_info}{kelas_info}{walas_info}."
-                    )
-                    self.login_status_label.configure(text_color=("#1f6e43", "#51cf66"))
-                    self.status_var.set(f"Terhubung sebagai {name}.")
-                    # Create credential lock for single-login enforcement
-                    if getattr(self, "security", None):
-                        self.security.create_credential_lock(uname)
                     is_silent = self._silent_login_mode
                     self._silent_login_mode = False
                     if self._login_prompt_dialog is not None and self._login_prompt_dialog.winfo_exists():
@@ -4018,6 +4097,7 @@ class RDMGuiApp(ctk.CTk):
                             instansi=instansi,
                         )
                 elif kind == "login_err":
+                    self._clear_profile_cache()
                     self.login_progress.stop()
                     self.login_progress.set(0)
                     self.btn_check_login.configure(state="normal", text="🔐 Login & Cek Akun")
