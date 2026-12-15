@@ -952,6 +952,7 @@ class RDMGuiApp(ctk.CTk):
             "identitas": tk.BooleanVar(value=False),
             "legger_pdf": tk.BooleanVar(value=False),
             "legger_excel": tk.BooleanVar(value=False),
+            "legger_detail": tk.BooleanVar(value=False),
             "template_rdm": tk.BooleanVar(value=False),
         }
         self.dl_classes_data: List[Dict[str, Any]] = []
@@ -1658,7 +1659,7 @@ class RDMGuiApp(ctk.CTk):
 
         # Card 1: Folder & Options
         card_cfg = ctk.CTkFrame(page, corner_radius=12)
-        card_cfg.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        card_cfg.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         card_cfg.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -1759,6 +1760,7 @@ class RDMGuiApp(ctk.CTk):
             ("identitas", "🪪 Identitas"),
             ("legger_pdf", "📑 Legger PDF"),
             ("legger_excel", "📗 Legger Excel (.xlsx)"),
+            ("legger_detail", "📊 Legger Detail Per Mapel (.xlsx)"),
             ("template_rdm", "📝 Template RDM (.xlsx)"),
         ]
         for idx, (key, text_lbl) in enumerate(doc_items):
@@ -1774,7 +1776,7 @@ class RDMGuiApp(ctk.CTk):
 
         # Card 3: Class Filter
         card_cls = ctk.CTkFrame(page, corner_radius=12)
-        card_cls.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        card_cls.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         card_cls.grid_columnconfigure(0, weight=1)
 
         cls_hdr = ctk.CTkFrame(card_cls, fg_color="transparent")
@@ -1835,16 +1837,16 @@ class RDMGuiApp(ctk.CTk):
             command=lambda: self._dl_set_all_classes(False),
         ).pack(side="left")
 
-        self.dl_classes_scroll = ctk.CTkScrollableFrame(card_cls, height=110, corner_radius=8)
-        self.dl_classes_scroll.grid(row=2, column=0, padx=16, pady=(0, 10), sticky="ew")
-        self.dl_classes_scroll.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        self.dl_classes_scroll = ctk.CTkScrollableFrame(card_cls, height=44, corner_radius=8)
+        self.dl_classes_scroll.grid(row=2, column=0, padx=16, pady=(0, 8), sticky="ew")
+        self.dl_classes_scroll.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1)
 
         ctk.CTkLabel(
             self.dl_classes_scroll,
             text="Mode 'Semua Kelas' aktif — klik 'Ambil Daftar Kelas' jika ingin memilih kelas tertentu.",
             font=self.font_small,
             text_color=("gray45", "gray60"),
-        ).grid(row=0, column=0, columnspan=4, padx=8, pady=12, sticky="w")
+        ).grid(row=0, column=0, columnspan=6, padx=8, pady=8, sticky="w")
         self.dl_cls_tools.grid_remove()
 
         # Card 4: Action & Log
@@ -1903,15 +1905,16 @@ class RDMGuiApp(ctk.CTk):
             font=self.font_small,
             text_color=("gray35", "gray70"),
             anchor="w",
-        ).grid(row=2, column=0, padx=16, pady=(0, 4), sticky="w")
+        ).grid(row=2, column=0, padx=16, pady=(2, 6), sticky="w")
 
         self.dl_log_text = ctk.CTkTextbox(
             card_dl_log,
+            height=150,
             font=self.font_mono,
             corner_radius=8,
             state="disabled",
         )
-        self.dl_log_text.grid(row=3, column=0, padx=14, pady=(0, 14), sticky="nsew")
+        self.dl_log_text.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="nsew")
         self.dl_log_text.tag_config("ERROR", foreground="#ff6b6b")
         self.dl_log_text.tag_config("SUCCESS", foreground="#51cf66")
         self.dl_log_text.tag_config("WARNING", foreground="#fcc419")
@@ -3137,21 +3140,23 @@ class RDMGuiApp(ctk.CTk):
             child.destroy()
 
         if self.dl_scope_var.get() == "all":
+            self.dl_classes_scroll.configure(height=44)
             ctk.CTkLabel(
                 self.dl_classes_scroll,
                 text="Mode 'Semua Kelas' aktif — klik 'Ambil Daftar Kelas' jika ingin memilih kelas tertentu.",
                 font=self.font_small,
                 text_color=("gray45", "gray60"),
-            ).grid(row=0, column=0, columnspan=4, padx=8, pady=12, sticky="w")
+            ).grid(row=0, column=0, columnspan=6, padx=8, pady=8, sticky="w")
             return
 
+        self.dl_classes_scroll.configure(height=90)
         if not self.dl_classes_data:
             ctk.CTkLabel(
                 self.dl_classes_scroll,
                 text="Belum ada daftar kelas. Klik '↻ Ambil Daftar Kelas' untuk memuat kelas dari RDM.",
                 font=self.font_small,
                 text_color=("gray45", "gray60"),
-            ).grid(row=0, column=0, columnspan=4, padx=8, pady=12, sticky="w")
+            ).grid(row=0, column=0, columnspan=6, padx=8, pady=8, sticky="w")
             return
 
         self.dl_class_vars.clear()
@@ -3160,8 +3165,8 @@ class RDMGuiApp(ctk.CTk):
             nama = cls_item.get("nama_kelas", f"Kelas {kid}")
             var = tk.BooleanVar(value=True)
             self.dl_class_vars[kid] = var
-            r_idx = idx // 4
-            c_idx = idx % 4
+            r_idx = idx // 6
+            c_idx = idx % 6
             ctk.CTkCheckBox(
                 self.dl_classes_scroll,
                 text=nama,

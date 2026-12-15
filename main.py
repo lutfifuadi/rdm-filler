@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.11"
+__version__ = "1.0.12"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -2093,10 +2093,13 @@ async def download_cetak_rapor_from_rdm(
     headless: bool = True,
     cancel_event: Optional[Any] = None,
     on_progress: Optional[Any] = None,
+    max_workers: int = 2,
+    skip_existing: bool = True,
+    reset_every_n_classes: int = 5,
 ) -> Dict[str, Any]:
     """
     Download Cetak Rapor batch (Rapor, Nilai, Sampul, Identitas, Legger) from /apps/proktor/cetakrapor.
-    Handles RDM client-side PDF generation (Swal2 single and multi-part downloads) and server-side fallback.
+    Supports auto-skip (resume), periodic browser context reset + auto re-login, and parallel workers.
     """
     if not username or not password:
         raise ValueError("Username dan Password wajib diisi.")
@@ -2110,6 +2113,7 @@ async def download_cetak_rapor_from_rdm(
     browser = None
     downloaded_files: List[str] = []
     classes_processed = 0
+    skipped_count = 0
 
     DOC_NAMES = {
         "rapor": "Rapor",
@@ -2118,56 +2122,141 @@ async def download_cetak_rapor_from_rdm(
         "identitas": "Identitas",
         "legger_pdf": "Legger_PDF",
         "legger_excel": "Legger_Excel",
+        "legger_detail": "Legger_Detail",
         "template_rdm": "Template_RDM",
     }
 
-    try:
-        browser = await _launch_headless_browser(pw, headless=headless)
-        page = await browser.new_page()
-        page.set_default_timeout(35000)
-        await page.set_viewport_size({"width": 1280, "height": 800})
+    def _get_target_dir(doc_type: str, safe_cls: str) -> Path:
+        doc_label = DOC_NAMES.get(doc_type, doc_type.capitalize())
+        if folder_structure == "class":
+            return output_dir / safe_cls
+        return output_dir / doc_label
 
-        if on_progress:
-            on_progress(0, 0, "Melakukan autentikasi ke RDM...")
-        await _login_headless_page(page, login_url, username, password)
+    def _is_doc_downloaded(doc_type: str, safe_cls: str) -> bool:
+        target_dir = _get_target_dir(doc_type, safe_cls)
+        doc_label = DOC_NAMES.get(doc_type, doc_type.capitalize())
+        if doc_type == "template_rdm":
+            p = target_dir / f"Template_{safe_cls}.xlsx"
+            return p.exists() and p.stat().st_size > 0
+        if doc_type == "legger_excel":
+            p = target_dir / f"Legger_{safe_cls}.xlsx"
+            return p.exists() and p.stat().st_size > 0
+        if doc_type == "legger_detail":
+            p = target_dir / f"Legger_Detail_{safe_cls}.xlsx"
+            return p.exists() and p.stat().st_size > 0
+        single_p = target_dir / f"{doc_label}_{safe_cls}.pdf"
+        part1_p = target_dir / f"{doc_label}_{safe_cls}_part1.pdf"
+        return (single_p.exists() and single_p.stat().st_size > 0) or (
+            part1_p.exists() and part1_p.stat().st_size > 0
+        )
 
-        current_url = page.url or ""
-        is_proktor = "/proktor" in current_url
-        if "/apps/" in current_url:
-            base_root = current_url.split("/apps/")[0].rstrip("/")
-        elif is_proktor:
-            base_root = current_url.split("/proktor")[0].rstrip("/")
+    async def _open_cetakrapor_context(target_url: Optional[str] = None):
+        ctx = await browser.new_context(viewport={"width": 1280, "height": 800})
+        pg = await ctx.new_page()
+        pg.set_default_timeout(35000)
+        await _login_headless_page(pg, login_url, username, password)
+
+        resolved_url = target_url
+        if not resolved_url:
+            current_url = pg.url or ""
+            is_proktor = "/proktor" in current_url
+            if "/apps/" in current_url:
+                base_root = current_url.split("/apps/")[0].rstrip("/")
+            elif is_proktor:
+                base_root = current_url.split("/proktor")[0].rstrip("/")
+            else:
+                base_root = login_url.split("/login")[0].rstrip("/")
+
+            prefix = f"{base_root}/apps/proktor" if "/apps/" in current_url else f"{base_root}/proktor"
+            candidate_urls = [
+                f"{prefix}/cetakrapor",
+                f"{prefix}/cetakraporra",
+                current_url,
+            ]
+            for u in candidate_urls:
+                try:
+                    resp = await pg.goto(u, wait_until="domcontentloaded", timeout=25000)
+                    if resp and resp.status < 400:
+                        resolved_url = u
+                        break
+                except Exception:
+                    continue
+            if not resolved_url:
+                resolved_url = candidate_urls[0]
         else:
-            base_root = login_url.split("/login")[0].rstrip("/")
-
-        prefix = f"{base_root}/apps/proktor" if "/apps/" in current_url else f"{base_root}/proktor"
-        candidate_urls = [
-            f"{prefix}/cetakrapor",
-            f"{prefix}/cetakraporra",
-            current_url,
-        ]
-
-        target_page = None
-        for u in candidate_urls:
-            try:
-                resp = await page.goto(u, wait_until="domcontentloaded", timeout=25000)
-                if resp and resp.status < 400:
-                    target_page = u
-                    break
-            except Exception:
-                continue
-
-        if not target_page:
-            target_page = candidate_urls[0]
+            await pg.goto(resolved_url, wait_until="domcontentloaded", timeout=25000)
 
         await asyncio.sleep(1.5)
+        return ctx, pg, resolved_url
+
+    async def _select_class_and_wait(
+        pg: Any, idx_c: int, total_cls: int, tingkat_id_val: str, kelas_id_val: str, cls_name: str
+    ) -> int:
+        sels = pg.locator('select:not([name$="_length"])')
+        try:
+            await sels.nth(0).select_option(value=tingkat_id_val)
+        except Exception as e:
+            if on_progress:
+                on_progress(idx_c, total_cls, f"Gagal memilih tingkat {tingkat_id_val} ({e})")
+            return -1
+
+        for _ in range(30):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+            val_ok = await sels.nth(1).evaluate(
+                "(el, kid) => Array.from(el.options).some(o => String(o.value) === String(kid))",
+                kelas_id_val,
+            )
+            if val_ok:
+                break
+            await asyncio.sleep(0.2)
+
+        try:
+            await sels.nth(1).select_option(value=kelas_id_val)
+        except Exception as e:
+            if on_progress:
+                on_progress(idx_c, total_cls, f"Gagal memilih kelas {cls_name} ({e})")
+            return -1
+
+        await asyncio.sleep(0.4)
+        for attempt in range(40):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+            res_count = await pg.evaluate(
+                """() => {
+                    const proc = document.querySelector('.dataTables_processing');
+                    if (proc && proc.offsetParent !== null && getComputedStyle(proc).display !== 'none') return -1;
+                    const table = document.querySelector('table.dataTable, table');
+                    if (!table) return -1;
+                    const rows = table.querySelectorAll('tbody tr');
+                    if (rows.length === 0) return -1;
+                    if (rows.length === 1) {
+                        const emptyCell = rows[0].querySelector('.dataTables_empty');
+                        const txt = (rows[0].innerText || '').toLowerCase();
+                        if (emptyCell || txt.includes('no data') || txt.includes('tidak ada data')) return 0;
+                    }
+                    return rows.length;
+                }"""
+            )
+            if res_count > 0:
+                return res_count
+            if res_count == 0 and attempt >= 12:
+                return 0
+            await asyncio.sleep(0.3)
+        return 0
+
+    try:
+        browser = await _launch_headless_browser(pw, headless=headless)
+        if on_progress:
+            on_progress(0, 0, "Melakukan autentikasi ke RDM...")
+        init_ctx, init_page, target_page = await _open_cetakrapor_context()
 
         # Ensure classes list
         classes_to_process = selected_classes
         if not classes_to_process:
             if on_progress:
                 on_progress(0, 0, "Membaca daftar kelas dari RDM...")
-            classes_to_process = await page.evaluate(
+            classes_to_process = await init_page.evaluate(
                 """async () => {
                     try {
                         const res = await fetch("proktor/kelas/datatingkat", {
@@ -2197,11 +2286,11 @@ async def download_cetak_rapor_from_rdm(
         if not classes_to_process:
             # Fallback DOM
             for _ in range(25):
-                sels = page.locator("select")
+                sels = init_page.locator("select")
                 if await sels.count() >= 2:
                     break
                 await asyncio.sleep(0.4)
-            sels = page.locator("select")
+            sels = init_page.locator("select")
             if await sels.count() >= 2:
                 tingkat_opts = await sels.nth(0).evaluate(
                     "el => Array.from(el.options).map(o => ({v: o.value, t: o.text.trim()}))"
@@ -2228,358 +2317,638 @@ async def download_cetak_rapor_from_rdm(
                             })
 
         if not classes_to_process:
+            await init_ctx.close()
             raise ValueError("Tidak dapat menemukan daftar kelas di halaman cetak rapor RDM.")
 
         total_classes = len(classes_to_process)
-        if on_progress:
-            on_progress(0, total_classes, f"Memulai pengunduhan untuk {total_classes} kelas...")
 
-        sels = page.locator('select:not([name$="_length"])')
-
+        # Filter out classes whose requested documents already exist (resume support)
+        pending_items: List[Tuple[int, Dict[str, Any], List[str]]] = []
         for idx_c, cls_info in enumerate(classes_to_process, start=1):
-            if cancel_event and cancel_event.is_set():
-                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-
-            tingkat_id = str(cls_info["tingkat_id"])
-            kelas_id = str(cls_info["kelas_id"])
-            nama_kelas = cls_info.get("nama_kelas") or cls_info.get("kelas_nama") or f"Kelas_{kelas_id}"
+            nama_kelas = cls_info.get("nama_kelas") or cls_info.get("kelas_nama") or f"Kelas_{cls_info['kelas_id']}"
             safe_cls = re.sub(r"[^A-Za-z0-9._-]+", "_", nama_kelas).strip("_")
-
-            if on_progress:
-                on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Membuka {nama_kelas}...")
-
-            # Select Tingkat
-            try:
-                await sels.nth(0).select_option(value=tingkat_id)
-            except Exception as e:
-                if on_progress:
-                    on_progress(idx_c, total_classes, f"Gagal memilih tingkat {tingkat_id} ({e})")
-                continue
-
-            # Wait for Kelas select to populate and contain target kelas_id
-            for _ in range(30):
-                if cancel_event and cancel_event.is_set():
-                    raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-                val_ok = await sels.nth(1).evaluate(
-                    "(el, kid) => Array.from(el.options).some(o => String(o.value) === String(kid))",
-                    kelas_id,
-                )
-                if val_ok:
-                    break
-                await asyncio.sleep(0.2)
-
-            try:
-                await sels.nth(1).select_option(value=kelas_id)
-            except Exception as e:
-                if on_progress:
-                    on_progress(idx_c, total_classes, f"Gagal memilih kelas {nama_kelas} ({e})")
-                continue
-
-            # Wait for student table AJAX to load (avoid breaking early on initial "No data" row)
-            await asyncio.sleep(0.4)
-            student_count = 0
-            for attempt in range(40):
-                if cancel_event and cancel_event.is_set():
-                    raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-                res_count = await page.evaluate(
-                    """() => {
-                        const proc = document.querySelector('.dataTables_processing');
-                        if (proc && proc.offsetParent !== null && getComputedStyle(proc).display !== 'none') return -1;
-                        const table = document.querySelector('table.dataTable, table');
-                        if (!table) return -1;
-                        const rows = table.querySelectorAll('tbody tr');
-                        if (rows.length === 0) return -1;
-                        if (rows.length === 1) {
-                            const emptyCell = rows[0].querySelector('.dataTables_empty');
-                            const txt = (rows[0].innerText || '').toLowerCase();
-                            if (emptyCell || txt.includes('no data') || txt.includes('tidak ada data')) return 0;
-                        }
-                        return rows.length;
-                    }"""
-                )
-                if res_count > 0:
-                    student_count = res_count
-                    break
-                if res_count == 0 and attempt >= 12:
-                    student_count = 0
-                    break
-                await asyncio.sleep(0.3)
-
-            if student_count == 0:
-                if on_progress:
-                    on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Kelas {nama_kelas} kosong (0 siswa), dilewati.")
-                continue
-
-            # Brief pause for Vue state to stabilize
-            await asyncio.sleep(0.6)
-
-            # Process each requested document
-            for doc_type in doc_types:
-                if cancel_event and cancel_event.is_set():
-                    raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-
-                doc_label = DOC_NAMES.get(doc_type, doc_type.capitalize())
-
-                # Determine target folder
-                if folder_structure == "class":
-                    target_dir = output_dir / safe_cls
-                else:
-                    target_dir = output_dir / doc_label
-                target_dir.mkdir(parents=True, exist_ok=True)
-
-                if on_progress:
-                    on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Menyiapkan {doc_label} {nama_kelas}...")
-
-                # A. Handle Template RDM (.xlsx)
-                if doc_type == "template_rdm":
-                    try:
-                        students = await page.evaluate(
-                            """() => {
-                                const out = [];
-                                const rows = document.querySelectorAll('table.dataTable tbody tr, table tbody tr');
-                                for (const tr of rows) {
-                                    const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
-                                    if (tds.length < 3) continue;
-                                    let nisn = tds[1] || '';
-                                    let nama = tds[2] || '';
-                                    if (nisn || nama) {
-                                        out.push({ nisn, nama });
-                                    }
-                                }
-                                return out;
-                            }"""
-                        )
-                        if students:
-                            import openpyxl
-                            from openpyxl.styles import Font, PatternFill, Alignment
-
-                            wb = openpyxl.Workbook()
-                            ws = wb.active
-                            ws.title = safe_cls[:30]
-                            headers = ["Kelas", "NISN", "Nama", "TP_1", "TP_2", "TP_3", "SAS"]
-                            ws.append(headers)
-                            header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
-                            header_font = Font(bold=True, color="FFFFFF")
-                            for col_idx in range(1, len(headers) + 1):
-                                c = ws.cell(row=1, column=col_idx)
-                                c.fill = header_fill
-                                c.font = header_font
-                                c.alignment = Alignment(horizontal="center", vertical="center")
-
-                            for r_i, st in enumerate(students, start=2):
-                                ws.append([nama_kelas, str(st.get("nisn") or ""), st.get("nama") or "", "", "", "", ""])
-                                ws.cell(row=r_i, column=2).number_format = "@"
-
-                            dest = target_dir / f"Template_{safe_cls}.xlsx"
-                            wb.save(dest)
-                            downloaded_files.append(str(dest))
-                            if on_progress:
-                                on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Tersimpan: {dest.name}")
-                    except Exception as t_exc:
-                        if on_progress:
-                            on_progress(idx_c, total_classes, f"Gagal membuat Template {nama_kelas}: {t_exc}")
-                    continue
-
-                # B. Handle Legger Excel (.xlsx)
-                if doc_type == "legger_excel":
-                    try:
-                        legger_href = await page.evaluate(
-                            """(kid) => {
-                                const a = document.querySelector(`a[href*="leggerexcel/${kid}"], a[href*="leggerexcel"]`);
-                                return a ? a.getAttribute('href') : null;
-                            }""",
-                            kelas_id,
-                        )
-                        if not legger_href:
-                            legger_href = f"cetak/rapor/leggerexcel/{kelas_id}"
-
-                        async with page.expect_download(timeout=35000) as dl_info:
-                            await page.evaluate(
-                                """(h) => {
-                                    let a = document.querySelector(`a[href="${h}"]`);
-                                    if (a) { a.click(); return; }
-                                    a = document.createElement('a');
-                                    a.href = h;
-                                    document.body.appendChild(a);
-                                    a.click();
-                                    a.remove();
-                                }""",
-                                legger_href,
-                            )
-                        dl = await dl_info.value
-                        dest = target_dir / f"Legger_{safe_cls}.xlsx"
-                        await dl.save_as(str(dest))
-                        downloaded_files.append(str(dest))
-                        if on_progress:
-                            on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Tersimpan: {dest.name}")
-                    except Exception as l_exc:
-                        if on_progress:
-                            on_progress(idx_c, total_classes, f"Gagal download Legger Excel {nama_kelas}: {l_exc}")
-                    continue
-
-                # C. Handle PDF Documents (Rapor, Nilai, Sampul, Identitas, Legger PDF)
-                # Click document generation button
-                click_res = await page.evaluate(
-                    """(dtype) => {
-                        const header = document.querySelector('.card-header');
-                        if (!header) return { success: false, err: "Header tidak ditemukan" };
-                        const buttons = Array.from(document.querySelectorAll('.card-header button, .card-header a, .dropdown-menu button, .dropdown-menu a'));
-                        let target = null;
-                        for (const b of buttons) {
-                            const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
-                            const href = (b.getAttribute('href') || '').toLowerCase();
-                            if (dtype === "rapor" && (txt.includes('semua rapor') || txt === 'rapor')) { target = b; break; }
-                            if (dtype === "nilai" && (txt.includes('semua nilai') || txt === 'nilai')) { target = b; break; }
-                            if (dtype === "sampul" && txt.includes('sampul')) { target = b; break; }
-                            if (dtype === "identitas" && txt.includes('identitas')) { target = b; break; }
-                            if (dtype === "legger_pdf" && (txt.includes('legger pdf') || href.includes('cetakleggerrapor'))) { target = b; break; }
-                        }
-                        if (target) {
-                            target.click();
-                            return { success: true };
-                        }
-                        return { success: false, not_found: true };
-                    }""",
-                    doc_type,
-                )
-
-                if not click_res.get("success"):
+            if skip_existing:
+                missing_docs = [dt for dt in doc_types if not _is_doc_downloaded(dt, safe_cls)]
+                if not missing_docs:
+                    skipped_count += 1
+                    classes_processed += 1
                     if on_progress:
-                        on_progress(idx_c, total_classes, f"Dokumen {doc_label} tidak tersedia untuk kelas {nama_kelas}, dilewati.")
+                        on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] [SKIP] Semua dokumen {nama_kelas} sudah ada.")
                     continue
+            else:
+                missing_docs = list(doc_types)
+            pending_items.append((idx_c, cls_info, missing_docs))
 
-                # Wait for generation and SweetAlert2 popup
-                modal_detected = False
-                for _ in range(360):  # Up to ~180 seconds for large class client-side rendering
+        if not pending_items:
+            await init_ctx.close()
+            if on_progress:
+                on_progress(total_classes, total_classes, f"Semua dokumen ({total_classes} kelas) sudah lengkap!")
+            return {
+                "output_dir": str(output_dir),
+                "files": downloaded_files,
+                "total_files": 0,
+                "classes_processed": classes_processed,
+                "skipped_classes": skipped_count,
+                "cancelled": False,
+            }
+
+        worker_count = max(1, min(max_workers, len(pending_items)))
+        if on_progress:
+            on_progress(
+                0,
+                total_classes,
+                f"Memulai pengunduhan {len(pending_items)} kelas ({skipped_count} dilewati) dengan {worker_count} worker paralel...",
+            )
+
+        queue: asyncio.Queue = asyncio.Queue()
+        for item in pending_items:
+            queue.put_nowait(item)
+
+        async def _worker(worker_id: int, reuse_init: bool = False):
+            nonlocal classes_processed
+            ctx = init_ctx if reuse_init else None
+            pg = init_page if reuse_init else None
+            handled_since_reset = 0
+
+            try:
+                while not queue.empty():
                     if cancel_event and cancel_event.is_set():
                         raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
 
-                    # Check and stream #rdmProgres if visible
-                    p_info = await page.evaluate(
-                        """() => {
-                            const p = document.getElementById('rdmProgres');
-                            if (!p) return null;
-                            const j = (p.querySelector('.judul') || {}).textContent || '';
-                            const n = (p.querySelector('.nama') || {}).textContent || '';
-                            const r = (p.querySelector('.rincian') || {}).textContent || '';
-                            return `${j} ${r} ${n}`.trim();
-                        }"""
+                    try:
+                        idx_c, cls_info, missing_docs = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+
+                    tingkat_id = str(cls_info["tingkat_id"])
+                    kelas_id = str(cls_info["kelas_id"])
+                    nama_kelas = cls_info.get("nama_kelas") or cls_info.get("kelas_nama") or f"Kelas_{kelas_id}"
+                    safe_cls = re.sub(r"[^A-Za-z0-9._-]+", "_", nama_kelas).strip("_")
+
+                    # Periodic context reset or session check to avoid memory bloat / expired session
+                    need_new_ctx = (ctx is None) or (
+                        reset_every_n_classes > 0 and handled_since_reset >= reset_every_n_classes
                     )
-                    if p_info and on_progress:
-                        on_progress(idx_c, total_classes, f"[{safe_cls}] {p_info}")
+                    if not need_new_ctx and pg is not None:
+                        try:
+                            if "/login" in (pg.url or "").lower():
+                                need_new_ctx = True
+                        except Exception:
+                            need_new_ctx = True
 
-                    # Check for SweetAlert2 modal
-                    modal_state = await page.evaluate(
-                        """() => {
-                            const p = document.querySelector('.swal2-popup.swal2-show, .swal2-modal');
-                            if (!p) return null;
-                            const title = (p.querySelector('.swal2-title') || {}).textContent || '';
-                            const isError = p.classList.contains('swal2-error') || title.toLowerCase().includes('gagal') || title.toLowerCase().includes('error');
+                    if need_new_ctx:
+                        if ctx is not None:
+                            try:
+                                await ctx.close()
+                            except Exception:
+                                pass
+                        if on_progress:
+                            on_progress(idx_c, total_classes, f"[W{worker_id}] Membuka sesi baru RDM...")
+                        ctx, pg, _ = await _open_cetakrapor_context(target_page)
+                        handled_since_reset = 0
 
-                            const unduhBtns = Array.from(p.querySelectorAll('button[data-unduh]'));
-                            const unduhCount = unduhBtns.length;
+                    if on_progress:
+                        on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Membuka {nama_kelas}...")
 
-                            const cancelBtn = p.querySelector('.swal2-cancel');
-                            const cancelText = cancelBtn ? (cancelBtn.textContent || '').trim().toLowerCase() : '';
-                            const hasSingleUnduh = cancelText.includes('unduh') || title.toLowerCase().includes('pdf siap');
-
-                            const confirmBtn = p.querySelector('.swal2-confirm');
-                            const confirmText = confirmBtn ? (confirmBtn.textContent || '').trim().toLowerCase() : '';
-                            const hasServerDownload = confirmText.includes('download');
-
-                            return { title, isError, unduhCount, hasSingleUnduh, hasServerDownload };
-                        }"""
+                    student_count = await _select_class_and_wait(
+                        pg, idx_c, total_classes, tingkat_id, kelas_id, nama_kelas
                     )
+                    if student_count < 0:
+                        # Retry once with a fresh context in case session expired mid-select
+                        try:
+                            await ctx.close()
+                        except Exception:
+                            pass
+                        ctx, pg, _ = await _open_cetakrapor_context(target_page)
+                        handled_since_reset = 0
+                        student_count = await _select_class_and_wait(
+                            pg, idx_c, total_classes, tingkat_id, kelas_id, nama_kelas
+                        )
+                        if student_count < 0:
+                            continue
 
-                    if modal_state:
-                        modal_detected = True
+                    if student_count == 0:
+                        if on_progress:
+                            on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Kelas {nama_kelas} kosong (0 siswa), dilewati.")
+                        handled_since_reset += 1
+                        classes_processed += 1
+                        continue
 
-                        if modal_state.get("isError"):
-                            err_msg = modal_state.get("title") or "Error tidak diketahui"
-                            if on_progress:
-                                on_progress(idx_c, total_classes, f"[{safe_cls}] Error RDM: {err_msg}")
-                            await page.keyboard.press("Escape")
-                            await asyncio.sleep(0.5)
-                            break
+                    await asyncio.sleep(0.6)
 
-                        # Multi-part PDF (>25 students)
-                        if modal_state.get("unduhCount", 0) > 0:
-                            p_count = modal_state["unduhCount"]
-                            if on_progress:
-                                on_progress(idx_c, total_classes, f"[{safe_cls}] PDF {doc_label} siap ({p_count} bagian). Mengunduh...")
-                            for p_i in range(p_count):
-                                if cancel_event and cancel_event.is_set():
-                                    raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-                                part_sel = f'button[data-unduh="{p_i}"]'
-                                async with page.expect_download(timeout=45000) as dl_info:
-                                    await page.click(part_sel)
+                    for doc_type in missing_docs:
+                        if cancel_event and cancel_event.is_set():
+                            raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+
+                        doc_label = DOC_NAMES.get(doc_type, doc_type.capitalize())
+                        target_dir = _get_target_dir(doc_type, safe_cls)
+                        target_dir.mkdir(parents=True, exist_ok=True)
+
+                        if on_progress:
+                            on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Menyiapkan {doc_label} {nama_kelas}...")
+
+                        # A. Handle Template RDM (.xlsx)
+                        if doc_type == "template_rdm":
+                            try:
+                                students = await pg.evaluate(
+                                    """() => {
+                                        const out = [];
+                                        const rows = document.querySelectorAll('table.dataTable tbody tr, table tbody tr');
+                                        for (const tr of rows) {
+                                            const tds = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
+                                            if (tds.length < 3) continue;
+                                            let nisn = tds[1] || '';
+                                            let nama = tds[2] || '';
+                                            if (nisn || nama) {
+                                                out.push({ nisn, nama });
+                                            }
+                                        }
+                                        return out;
+                                    }"""
+                                )
+                                if students:
+                                    import openpyxl
+                                    from openpyxl.styles import Font, PatternFill, Alignment
+
+                                    wb = openpyxl.Workbook()
+                                    ws = wb.active
+                                    ws.title = safe_cls[:30]
+                                    headers = ["Kelas", "NISN", "Nama", "TP_1", "TP_2", "TP_3", "SAS"]
+                                    ws.append(headers)
+                                    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+                                    header_font = Font(bold=True, color="FFFFFF")
+                                    for col_idx in range(1, len(headers) + 1):
+                                        c = ws.cell(row=1, column=col_idx)
+                                        c.fill = header_fill
+                                        c.font = header_font
+                                        c.alignment = Alignment(horizontal="center", vertical="center")
+
+                                    for r_i, st in enumerate(students, start=2):
+                                        ws.append([nama_kelas, str(st.get("nisn") or ""), st.get("nama") or "", "", "", "", ""])
+                                        ws.cell(row=r_i, column=2).number_format = "@"
+
+                                    dest = target_dir / f"Template_{safe_cls}.xlsx"
+                                    wb.save(dest)
+                                    downloaded_files.append(str(dest))
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Tersimpan: {dest.name}")
+                            except Exception as t_exc:
+                                if on_progress:
+                                    on_progress(idx_c, total_classes, f"Gagal membuat Template {nama_kelas}: {t_exc}")
+                            continue
+
+                        # A2. Handle Legger Detail Per Sub-Mapel (.xlsx via /cetak/data/nilai)
+                        if doc_type == "legger_detail":
+                            try:
+                                students_list = await pg.evaluate(
+                                    """async ([kid, tid]) => {
+                                        const dsUrl = new URL('/proktor/siswa/datasiswa', window.location.origin).href;
+                                        const dsResp = await fetch(dsUrl, {
+                                            method: 'POST',
+                                            headers: {
+                                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                                                'X-Requested-With': 'XMLHttpRequest'
+                                            },
+                                            body: `kelas_id=${encodeURIComponent(kid)}&tingkat_id=${encodeURIComponent(tid)}`,
+                                            signal: AbortSignal.timeout(20000)
+                                        });
+                                        if (!dsResp.ok) throw new Error('Gagal membaca daftar siswa dari RDM');
+                                        const dsJson = await dsResp.json();
+                                        return Array.isArray(dsJson) ? dsJson : (dsJson.data || dsJson.siswa || []);
+                                    }""",
+                                    [kelas_id, tingkat_id],
+                                )
+
+                                mapel_list = []
+                                mapel_aktif = []
+                                meta = {}
+                                st_rows = []
+                                total_st = len(students_list or [])
+
+                                for idx_s, st in enumerate(students_list or [], start=1):
+                                    if cancel_event and cancel_event.is_set():
+                                        raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+                                    sid = str(st.get("siswa_id") or st.get("id") or "")
+                                    if not sid:
+                                        continue
+                                    st_name = st.get("siswa_nama") or st.get("nama") or sid
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] Menarik nilai detail {idx_s}/{total_st}: {st_name}")
+
+                                    n_res = None
+                                    for _retry in range(2):
+                                        try:
+                                            n_res = await asyncio.wait_for(
+                                                pg.evaluate(
+                                                    """async ([kid, sid]) => {
+                                                        const nilaiUrl = new URL('/cetak/data/nilai', window.location.origin).href;
+                                                        const nResp = await fetch(nilaiUrl, {
+                                                            method: 'POST',
+                                                            headers: {
+                                                                'Content-Type': 'application/json',
+                                                                'X-Requested-With': 'XMLHttpRequest'
+                                                            },
+                                                            body: JSON.stringify({ kelas_id: String(kid), siswa_id: String(sid) }),
+                                                            signal: AbortSignal.timeout(15000)
+                                                        });
+                                                        if (!nResp.ok) return null;
+                                                        const nJson = await nResp.json();
+                                                        return nJson && nJson.data ? nJson.data : null;
+                                                    }""",
+                                                    [kelas_id, sid],
+                                                ),
+                                                timeout=20.0,
+                                            )
+                                            break
+                                        except Exception:
+                                            await asyncio.sleep(0.5)
+                                    if not n_res:
+                                        continue
+                                    if not mapel_list and isinstance(n_res.get("mapel"), list):
+                                        mapel_list = n_res["mapel"]
+                                    if not mapel_aktif and isinstance(n_res.get("mapel_aktif"), list):
+                                        mapel_aktif = [str(x) for x in n_res["mapel_aktif"]]
+                                    if not meta.get("lembaga") and isinstance(n_res.get("lembaga"), dict):
+                                        ta = n_res.get("tahunajaran")
+                                        sm = n_res.get("semester")
+                                        meta = {
+                                            "lembaga": n_res["lembaga"].get("nama") or "",
+                                            "tahunajaran": (ta.get("tahunajaran_nama") or ta.get("nama") or "") if isinstance(ta, dict) else str(ta or ""),
+                                            "semester": (sm.get("semester_nama") or sm.get("nama") or "") if isinstance(sm, dict) else str(sm or ""),
+                                        }
+                                    rapor_obj = n_res.get("rapor") or {}
+                                    sem_key = str(n_res.get("semester_id") or "")
+                                    sem_scores = rapor_obj.get(sem_key)
+                                    if not isinstance(sem_scores, dict) and isinstance(rapor_obj, dict) and rapor_obj:
+                                        sem_scores = next(iter(rapor_obj.values()), {})
+                                    scores = {}
+                                    if isinstance(sem_scores, dict):
+                                        for mid, val in sem_scores.items():
+                                            scores[str(mid)] = val.get("n", "") if isinstance(val, dict) else ""
+                                    st_rows.append({
+                                        "nis": st.get("siswa_nis") or st.get("nis") or "",
+                                        "nisn": st.get("siswa_nisn") or st.get("nisn") or "",
+                                        "nama": st_name,
+                                        "jk": st.get("siswa_gender") or st.get("siswa_jk") or st.get("jk") or "",
+                                        "scores": scores,
+                                    })
+
+                                detail_res = {"rows": st_rows, "mapel": mapel_list, "mapel_aktif": mapel_aktif, "meta": meta}
+                                if st_rows:
+                                    import openpyxl
+                                    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+                                    from openpyxl.utils import get_column_letter
+
+                                    m_lookup = {str(m.get("mapel_id")): m for m in (detail_res.get("mapel") or [])}
+                                    active_ids = [str(x) for x in (detail_res.get("mapel_aktif") or [])]
+                                    if not active_ids:
+                                        seen_ids = set()
+                                        for r in st_rows:
+                                            for k in (r.get("scores") or {}).keys():
+                                                if k not in seen_ids:
+                                                    seen_ids.add(k)
+                                                    active_ids.append(k)
+
+                                    mapel_cols = []
+                                    for mid in active_ids:
+                                        m_obj = m_lookup.get(mid, {})
+                                        m_name = re.sub(r"\s+", " ", str(m_obj.get("mapel_nama") or mid)).strip()
+                                        m_alias = re.sub(r"\s+", " ", str(m_obj.get("mapel_alias") or "")).strip()
+                                        col_label = f"{m_name} ({m_alias})" if m_alias else m_name
+                                        mapel_cols.append((mid, col_label))
+
+                                    wb = openpyxl.Workbook()
+                                    ws = wb.active
+                                    ws.title = safe_cls[:30]
+
+                                    meta = detail_res.get("meta") or {}
+                                    ws.cell(row=1, column=1, value=f"LEGGER DETAIL PER SUB-MAPEL - {nama_kelas}").font = Font(bold=True, size=13)
+                                    meta_parts = [p for p in [meta.get("lembaga"), meta.get("tahunajaran"), meta.get("semester")] if p]
+                                    if meta_parts:
+                                        ws.cell(row=2, column=1, value=" | ".join(meta_parts)).font = Font(italic=True, size=10)
+
+                                    headers = ["No", "NIS", "NISN", "Nama", "JK"] + [lbl for _, lbl in mapel_cols] + ["Jumlah", "Rata-Rata"]
+                                    header_row = 4
+
+                                    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+                                    header_font = Font(bold=True, color="FFFFFF")
+                                    thin_side = Side(style="thin", color="D0D7DE")
+                                    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+                                    for col_idx, h_text in enumerate(headers, start=1):
+                                        c = ws.cell(row=header_row, column=col_idx, value=h_text)
+                                        c.fill = header_fill
+                                        c.font = header_font
+                                        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                                        c.border = cell_border
+                                    ws.row_dimensions[header_row].height = 30
+
+                                    for idx_r, st in enumerate(st_rows, start=1):
+                                        r_num = header_row + idx_r
+                                        scores_dict = st.get("scores") or {}
+                                        numeric_vals = []
+                                        row_vals = [
+                                            idx_r,
+                                            str(st.get("nis") or ""),
+                                            str(st.get("nisn") or ""),
+                                            st.get("nama") or "",
+                                            st.get("jk") or "",
+                                        ]
+                                        for mid, _ in mapel_cols:
+                                            raw_v = scores_dict.get(mid, "")
+                                            num_v = raw_v
+                                            if isinstance(raw_v, str) and raw_v.strip():
+                                                try:
+                                                    f_v = float(raw_v.replace(",", "."))
+                                                    num_v = int(f_v) if f_v.is_integer() else f_v
+                                                    numeric_vals.append(f_v)
+                                                except ValueError:
+                                                    pass
+                                            elif isinstance(raw_v, (int, float)):
+                                                numeric_vals.append(float(raw_v))
+                                            row_vals.append(num_v)
+
+                                        total_v = round(sum(numeric_vals), 2) if numeric_vals else 0
+                                        if isinstance(total_v, float) and total_v.is_integer():
+                                            total_v = int(total_v)
+                                        avg_v = round(sum(numeric_vals) / len(numeric_vals), 2) if numeric_vals else 0
+                                        row_vals.extend([total_v, avg_v])
+
+                                        ws.append(row_vals)
+                                        ws.cell(row=r_num, column=2).number_format = "@"
+                                        ws.cell(row=r_num, column=3).number_format = "@"
+                                        for c_i in range(1, len(headers) + 1):
+                                            cell = ws.cell(row=r_num, column=c_i)
+                                            cell.border = cell_border
+                                            if c_i in (1, 2, 3, 5) or c_i > 5:
+                                                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                                    ws.freeze_panes = "F5"
+                                    for c_i in range(1, len(headers) + 1):
+                                        col_letter = get_column_letter(c_i)
+                                        if c_i == 1:
+                                            ws.column_dimensions[col_letter].width = 5
+                                        elif c_i in (2, 3):
+                                            ws.column_dimensions[col_letter].width = 14
+                                        elif c_i == 4:
+                                            ws.column_dimensions[col_letter].width = 32
+                                        elif c_i == 5:
+                                            ws.column_dimensions[col_letter].width = 5
+                                        else:
+                                            ws.column_dimensions[col_letter].width = max(13, min(24, len(headers[c_i - 1]) + 2))
+
+                                    dest = target_dir / f"Legger_Detail_{safe_cls}.xlsx"
+                                    wb.save(dest)
+                                    downloaded_files.append(str(dest))
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Tersimpan: {dest.name} ({len(st_rows)} siswa, {len(mapel_cols)} mapel)")
+                                else:
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Tidak ada data nilai detail untuk {nama_kelas}.")
+                            except Exception as ld_exc:
+                                if on_progress:
+                                    on_progress(idx_c, total_classes, f"Gagal membuat Legger Detail {nama_kelas}: {ld_exc}")
+                            continue
+
+                        # B. Handle Legger Excel (.xlsx)
+                        if doc_type == "legger_excel":
+                            try:
+                                legger_href = await pg.evaluate(
+                                    """(kid) => {
+                                        const a = document.querySelector(`a[href*="leggerexcel/${kid}"], a[href*="leggerexcel"]`);
+                                        return a ? a.getAttribute('href') : null;
+                                    }""",
+                                    kelas_id,
+                                )
+                                if not legger_href:
+                                    legger_href = f"cetak/rapor/leggerexcel/{kelas_id}"
+
+                                async with pg.expect_download(timeout=35000) as dl_info:
+                                    await pg.evaluate(
+                                        """(h) => {
+                                            let a = document.querySelector(`a[href="${h}"]`);
+                                            if (a) { a.click(); return; }
+                                            a = document.createElement('a');
+                                            a.href = h;
+                                            document.body.appendChild(a);
+                                            a.click();
+                                            a.remove();
+                                        }""",
+                                        legger_href,
+                                    )
                                 dl = await dl_info.value
-                                dest = target_dir / f"{doc_label}_{safe_cls}_part{p_i + 1}.pdf"
+                                dest = target_dir / f"Legger_{safe_cls}.xlsx"
                                 await dl.save_as(str(dest))
                                 downloaded_files.append(str(dest))
                                 if on_progress:
-                                    on_progress(idx_c, total_classes, f"[{safe_cls}] Tersimpan: {dest.name}")
-                                await asyncio.sleep(0.4)
+                                    on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] Tersimpan: {dest.name}")
+                            except Exception as l_exc:
+                                if on_progress:
+                                    on_progress(idx_c, total_classes, f"Gagal download Legger Excel {nama_kelas}: {l_exc}")
+                            continue
 
-                            # Close modal
-                            await page.evaluate("""() => {
-                                const btn = document.querySelector('.swal2-confirm');
-                                if (btn) btn.click();
-                            }""")
-                            await asyncio.sleep(0.5)
-                            break
+                        # C. Handle PDF Documents (Rapor, Nilai, Sampul, Identitas, Legger PDF)
+                        click_res = await pg.evaluate(
+                            """(dtype) => {
+                                const header = document.querySelector('.card-header');
+                                if (!header) return { success: false, err: "Header tidak ditemukan" };
+                                const buttons = Array.from(document.querySelectorAll('.card-header button, .card-header a, .dropdown-menu button, .dropdown-menu a'));
+                                let target = null;
+                                for (const b of buttons) {
+                                    const txt = (b.innerText || b.textContent || '').trim().toLowerCase();
+                                    const href = (b.getAttribute('href') || '').toLowerCase();
+                                    if (dtype === "rapor" && (txt.includes('semua rapor') || txt === 'rapor')) { target = b; break; }
+                                    if (dtype === "nilai" && (txt.includes('semua nilai') || txt === 'nilai')) { target = b; break; }
+                                    if (dtype === "sampul" && txt.includes('sampul')) { target = b; break; }
+                                    if (dtype === "identitas" && txt.includes('identitas')) { target = b; break; }
+                                    if (dtype === "legger_pdf" && (txt.includes('legger pdf') || href.includes('cetakleggerrapor'))) { target = b; break; }
+                                }
+                                if (target) {
+                                    target.click();
+                                    return { success: true };
+                                }
+                                return { success: false, not_found: true };
+                            }""",
+                            doc_type,
+                        )
 
-                        # Single PDF file
-                        elif modal_state.get("hasSingleUnduh"):
+                        if not click_res.get("success"):
                             if on_progress:
-                                on_progress(idx_c, total_classes, f"[{safe_cls}] PDF {doc_label} siap. Mengunduh...")
-                            async with page.expect_download(timeout=45000) as dl_info:
-                                await page.evaluate(
-                                    """() => {
-                                        const btn = document.querySelector('.swal2-cancel');
+                                on_progress(idx_c, total_classes, f"Dokumen {doc_label} tidak tersedia untuk kelas {nama_kelas}, dilewati.")
+                            continue
+
+                        modal_detected = False
+                        loop = asyncio.get_running_loop()
+                        start_ts = loop.time()
+                        last_progress_ts = start_ts
+                        last_p_info = ""
+                        stall_timeout = 120.0
+                        max_total_timeout = 900.0
+
+                        while True:
+                            if cancel_event and cancel_event.is_set():
+                                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+
+                            now_ts = loop.time()
+                            if (now_ts - start_ts) > max_total_timeout or (now_ts - last_progress_ts) > stall_timeout:
+                                break
+
+                            p_info = await pg.evaluate(
+                                """() => {
+                                    const p = document.getElementById('rdmProgres');
+                                    if (!p || getComputedStyle(p).display === 'none') return null;
+                                    const j = (p.querySelector('.judul') || {}).textContent || '';
+                                    const n = (p.querySelector('.nama') || {}).textContent || '';
+                                    const r = (p.querySelector('.rincian') || {}).textContent || '';
+                                    return `${j} ${r} ${n}`.trim();
+                                }"""
+                            )
+                            if p_info:
+                                if p_info != last_p_info:
+                                    last_p_info = p_info
+                                    last_progress_ts = now_ts
+                                if on_progress:
+                                    on_progress(idx_c, total_classes, f"[{safe_cls}] {p_info}")
+
+                            modal_state = await pg.evaluate(
+                                """() => {
+                                    const p = document.querySelector('.swal2-popup.swal2-show, .swal2-modal');
+                                    if (!p) return null;
+                                    const title = (p.querySelector('.swal2-title') || {}).textContent || '';
+                                    const isError = p.classList.contains('swal2-error') || title.toLowerCase().includes('gagal') || title.toLowerCase().includes('error');
+
+                                    const unduhBtns = Array.from(p.querySelectorAll('button[data-unduh]'));
+                                    const unduhCount = unduhBtns.length;
+
+                                    const cancelBtn = p.querySelector('.swal2-cancel');
+                                    const cancelText = cancelBtn ? (cancelBtn.textContent || '').trim().toLowerCase() : '';
+                                    const hasSingleUnduh = cancelText.includes('unduh') || title.toLowerCase().includes('pdf siap');
+
+                                    const confirmBtn = p.querySelector('.swal2-confirm');
+                                    const confirmText = confirmBtn ? (confirmBtn.textContent || '').trim().toLowerCase() : '';
+                                    const hasServerDownload = confirmText.includes('download');
+
+                                    return { title, isError, unduhCount, hasSingleUnduh, hasServerDownload };
+                                }"""
+                            )
+
+                            if modal_state:
+                                modal_detected = True
+
+                                if modal_state.get("isError"):
+                                    err_msg = modal_state.get("title") or "Error tidak diketahui"
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] Error RDM: {err_msg}")
+                                    await pg.keyboard.press("Escape")
+                                    await asyncio.sleep(0.5)
+                                    break
+
+                                # Multi-part PDF (>25 students)
+                                if modal_state.get("unduhCount", 0) > 0:
+                                    p_count = modal_state["unduhCount"]
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] PDF {doc_label} siap ({p_count} bagian). Mengunduh...")
+                                    for p_i in range(p_count):
+                                        if cancel_event and cancel_event.is_set():
+                                            raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+                                        part_sel = f'button[data-unduh="{p_i}"]'
+                                        async with pg.expect_download(timeout=45000) as dl_info:
+                                            await pg.click(part_sel)
+                                        dl = await dl_info.value
+                                        dest = target_dir / f"{doc_label}_{safe_cls}_part{p_i + 1}.pdf"
+                                        await dl.save_as(str(dest))
+                                        downloaded_files.append(str(dest))
+                                        if on_progress:
+                                            on_progress(idx_c, total_classes, f"[{safe_cls}] Tersimpan: {dest.name}")
+                                        await asyncio.sleep(0.4)
+
+                                    await pg.evaluate("""() => {
+                                        const btn = document.querySelector('.swal2-confirm');
                                         if (btn) btn.click();
-                                        else {
-                                            const b = Array.from(document.querySelectorAll('button')).find(x => (x.innerText || '').toLowerCase().includes('unduh'));
-                                            if (b) b.click();
-                                        }
-                                    }"""
-                                )
-                            dl = await dl_info.value
-                            dest = target_dir / f"{doc_label}_{safe_cls}.pdf"
-                            await dl.save_as(str(dest))
-                            downloaded_files.append(str(dest))
-                            if on_progress:
-                                on_progress(idx_c, total_classes, f"[{safe_cls}] Tersimpan: {dest.name}")
+                                    }""")
+                                    await asyncio.sleep(0.5)
+                                    break
+
+                                # Single PDF file
+                                elif modal_state.get("hasSingleUnduh"):
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] PDF {doc_label} siap. Mengunduh...")
+                                    async with pg.expect_download(timeout=45000) as dl_info:
+                                        await pg.evaluate(
+                                            """() => {
+                                                const btn = document.querySelector('.swal2-cancel');
+                                                if (btn) btn.click();
+                                                else {
+                                                    const b = Array.from(document.querySelectorAll('button')).find(x => (x.innerText || '').toLowerCase().includes('unduh'));
+                                                    if (b) b.click();
+                                                }
+                                            }"""
+                                        )
+                                    dl = await dl_info.value
+                                    dest = target_dir / f"{doc_label}_{safe_cls}.pdf"
+                                    await dl.save_as(str(dest))
+                                    downloaded_files.append(str(dest))
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] Tersimpan: {dest.name}")
+                                    await asyncio.sleep(0.5)
+                                    break
+
+                                # Server-side fallback download
+                                elif modal_state.get("hasServerDownload"):
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] Mengunduh {doc_label} dari server...")
+                                    async with pg.expect_download(timeout=45000) as dl_info:
+                                        await pg.click(".swal2-confirm")
+                                    dl = await dl_info.value
+                                    dest = target_dir / f"{doc_label}_{safe_cls}.pdf"
+                                    await dl.save_as(str(dest))
+                                    downloaded_files.append(str(dest))
+                                    if on_progress:
+                                        on_progress(idx_c, total_classes, f"[{safe_cls}] Tersimpan: {dest.name}")
+                                    await asyncio.sleep(0.5)
+                                    break
+
                             await asyncio.sleep(0.5)
-                            break
 
-                        # Server-side fallback download
-                        elif modal_state.get("hasServerDownload"):
+                        if not modal_detected:
                             if on_progress:
-                                on_progress(idx_c, total_classes, f"[{safe_cls}] Mengunduh {doc_label} dari server...")
-                            async with page.expect_download(timeout=45000) as dl_info:
-                                await page.click(".swal2-confirm")
-                            dl = await dl_info.value
-                            dest = target_dir / f"{doc_label}_{safe_cls}.pdf"
-                            await dl.save_as(str(dest))
-                            downloaded_files.append(str(dest))
-                            if on_progress:
-                                on_progress(idx_c, total_classes, f"[{safe_cls}] Tersimpan: {dest.name}")
-                            await asyncio.sleep(0.5)
-                            break
+                                on_progress(idx_c, total_classes, f"[{safe_cls}] Timeout menunggu PDF {doc_label}. Mereset halaman...")
+                            try:
+                                await pg.reload(wait_until="domcontentloaded", timeout=25000)
+                                await asyncio.sleep(1.0)
+                                await _select_class_and_wait(pg, idx_c, total_classes, tingkat_id, kelas_id, nama_kelas)
+                                await asyncio.sleep(0.5)
+                            except Exception:
+                                pass
 
-                    await asyncio.sleep(0.5)
+                    handled_since_reset += 1
+                    classes_processed += 1
+            finally:
+                if ctx is not None:
+                    try:
+                        await ctx.close()
+                    except Exception:
+                        pass
 
-                if not modal_detected and on_progress:
-                    on_progress(idx_c, total_classes, f"[{safe_cls}] Timeout menunggu PDF {doc_label}.")
-
-            classes_processed += 1
+        worker_tasks = [
+            asyncio.create_task(_worker(w_idx + 1, reuse_init=(w_idx == 0)))
+            for w_idx in range(worker_count)
+        ]
+        try:
+            await asyncio.gather(*worker_tasks)
+        except BaseException:
+            for t in worker_tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*worker_tasks, return_exceptions=True)
+            raise
 
         return {
             "output_dir": str(output_dir),
             "files": downloaded_files,
             "total_files": len(downloaded_files),
             "classes_processed": classes_processed,
+            "skipped_classes": skipped_count,
             "cancelled": False,
         }
     except asyncio.CancelledError:
