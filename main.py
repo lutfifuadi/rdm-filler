@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.12"
+__version__ = "1.0.13"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -553,26 +553,7 @@ class RDMFormFiller:
         await self.page.fill(SEL_PASS, PASSWORD)
         
         # Handle optional tahun ajaran & semester selectors (some RDM versions)
-        try:
-            tahun_loc = self.page.locator(SEL_TAHUN_AJARAN)
-            if await tahun_loc.count() > 0 and await tahun_loc.first.is_visible():
-                # Select first valid option (skip placeholder)
-                options = await tahun_loc.locator('option').all()
-                if len(options) > 1:
-                    await tahun_loc.first.select_option(index=1)
-                    print(f"[INFO] Selected tahun ajaran: index 1")
-        except Exception as e:
-            print(f"[DEBUG] Tahun ajaran selection skipped: {e}")
-        
-        try:
-            semester_loc = self.page.locator(SEL_SEMESTER)
-            if await semester_loc.count() > 0 and await semester_loc.first.is_visible():
-                options = await semester_loc.locator('option').all()
-                if len(options) > 1:
-                    await semester_loc.first.select_option(index=1)
-                    print(f"[INFO] Selected semester: index 1")
-        except Exception as e:
-            print(f"[DEBUG] Semester selection skipped: {e}")
+        await _select_login_period(self.page)
         
         self._login_school_hint = await _extract_school_hint_from_login(self.page)
         await self.page.click(SEL_LOGIN_BTN)
@@ -1329,7 +1310,156 @@ async def _launch_headless_browser(pw, headless: bool = True):
     return await pw.chromium.launch(**launch_kwargs)
 
 
-async def _login_headless_page(page, login_url: str, username: str, password: str) -> str:
+def _normalize_period_choice(val: str) -> str:
+    """Normalize GUI/user academic year or semester choice; empty means auto/default active."""
+    cleaned = (val or "").strip()
+    if not cleaned or cleaned.lower() in ("otomatis", "otomatis (aktif)", "aktif", "default", "auto"):
+        return ""
+    return cleaned
+
+
+def fetch_rdm_period_options(login_url: str, timeout: int = 12) -> Dict[str, Any]:
+    """Fetch available Tahun Pelajaran and Semester options from the RDM login page."""
+    import html as _html
+    import ssl
+    import urllib.request
+
+    url = (login_url or "").strip()
+    if not url:
+        raise ValueError("Login URL belum diisi.")
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            )
+        },
+    )
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        raw_html = resp.read().decode("utf-8", errors="ignore")
+
+    def _parse_select(name_or_id: str) -> tuple[List[str], str]:
+        pattern = re.compile(
+            rf'<select[^>]+(?:name|id)\s*=\s*["\']{re.escape(name_or_id)}["\'][^>]*>(.*?)</select>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        m = pattern.search(raw_html)
+        if not m:
+            return [], ""
+        inner = m.group(1)
+        opt_re = re.compile(
+            r'<option([^>]*)>(.*?)</option>',
+            re.IGNORECASE | re.DOTALL,
+        )
+        items: List[str] = []
+        default_item = ""
+        for attrs, label_raw in opt_re.findall(inner):
+            val_m = re.search(r'value\s*=\s*["\']([^"\']*)["\']', attrs, re.IGNORECASE)
+            val = val_m.group(1).strip() if val_m else ""
+            label = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", "", label_raw))).strip()
+            if not val or not label or label.startswith("-"):
+                continue
+            if label not in items:
+                items.append(label)
+            if re.search(r'\bselected\b', attrs, re.IGNORECASE) and not default_item:
+                default_item = label
+        if not default_item and items:
+            default_item = items[0]
+        return items, default_item
+
+    tahun_list, default_tahun = _parse_select("tahunajaran")
+    semester_list, default_semester = _parse_select("semester")
+    return {
+        "tahun_ajaran": tahun_list,
+        "default_tahun_ajaran": default_tahun,
+        "semester": semester_list,
+        "default_semester": default_semester,
+    }
+
+
+async def _select_login_period(
+    page,
+    tahun_ajaran: str = "",
+    semester: str = "",
+) -> Dict[str, str]:
+    """Select optional tahun ajaran & semester dropdowns on the RDM login page."""
+    ta_target = _normalize_period_choice(tahun_ajaran)
+    sem_target = _normalize_period_choice(semester)
+    selected_info = {"tahun_ajaran": "", "semester": ""}
+
+    async def _pick_select(selector: str, target: str, field_label: str) -> str:
+        loc = page.locator(selector)
+        if await loc.count() == 0 or not await loc.first.is_visible():
+            if target:
+                print(f"[WARNING] Dropdown {field_label} tidak ditemukan di halaman login; pilihan '{target}' dilewati.")
+            return ""
+        opts = await loc.first.evaluate(
+            """el => Array.from(el.options).map((o, idx) => ({
+                index: idx,
+                value: (o.value || '').trim(),
+                text: (o.text || '').trim(),
+                selected: !!o.selected
+            }))"""
+        )
+        valid_opts = [o for o in opts if o["value"] and o["text"] and not o["text"].startswith("-")]
+        if not valid_opts:
+            return ""
+
+        if target:
+            target_l = target.lower()
+            matched = next(
+                (o for o in valid_opts if o["text"].lower() == target_l or o["value"] == target),
+                None,
+            )
+            if not matched:
+                matched = next((o for o in valid_opts if target_l in o["text"].lower()), None)
+            if not matched:
+                avail = ", ".join(o["text"] for o in valid_opts)
+                raise ValueError(
+                    f"{field_label} '{target}' tidak ditemukan di halaman login RDM. Pilihan tersedia: {avail}"
+                )
+            await loc.first.select_option(value=matched["value"])
+            print(f"[INFO] Selected {field_label}: {matched['text']}")
+            return matched["text"]
+
+        # Auto/default: keep server-preselected valid option if present, else first valid option
+        preselected = next((o for o in valid_opts if o["selected"]), None)
+        chosen = preselected or valid_opts[0]
+        await loc.first.select_option(value=chosen["value"])
+        print(f"[INFO] Selected {field_label} (aktif): {chosen['text']}")
+        return chosen["text"]
+
+    try:
+        selected_info["tahun_ajaran"] = await _pick_select(SEL_TAHUN_AJARAN, ta_target, "Tahun Pelajaran")
+    except ValueError:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Tahun ajaran selection skipped: {e}")
+
+    try:
+        selected_info["semester"] = await _pick_select(SEL_SEMESTER, sem_target, "Semester")
+    except ValueError:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Semester selection skipped: {e}")
+
+    return selected_info
+
+
+async def _login_headless_page(
+    page,
+    login_url: str,
+    username: str,
+    password: str,
+    tahun_ajaran: str = "",
+    semester: str = "",
+) -> str:
     """Navigate to login_url and authenticate, raising on invalid credentials or timeout."""
     page.set_default_timeout(15000)
     await page.goto(login_url, wait_until="domcontentloaded", timeout=20000)
@@ -1338,25 +1468,7 @@ async def _login_headless_page(page, login_url: str, username: str, password: st
     await page.fill(SEL_PASS, password)
     
     # Handle optional tahun ajaran & semester selectors
-    try:
-        tahun_loc = page.locator(SEL_TAHUN_AJARAN)
-        if await tahun_loc.count() > 0 and await tahun_loc.first.is_visible():
-            options = await tahun_loc.locator('option').all()
-            if len(options) > 1:
-                await tahun_loc.first.select_option(index=1)
-                print(f"[INFO] Selected tahun ajaran: index 1")
-    except Exception as e:
-        print(f"[DEBUG] Tahun ajaran selection skipped: {e}")
-    
-    try:
-        semester_loc = page.locator(SEL_SEMESTER)
-        if await semester_loc.count() > 0 and await semester_loc.first.is_visible():
-            options = await semester_loc.locator('option').all()
-            if len(options) > 1:
-                await semester_loc.first.select_option(index=1)
-                print(f"[INFO] Selected semester: index 1")
-    except Exception as e:
-        print(f"[DEBUG] Semester selection skipped: {e}")
+    await _select_login_period(page, tahun_ajaran=tahun_ajaran, semester=semester)
     
     await page.click(SEL_LOGIN_BTN)
 
@@ -1364,7 +1476,7 @@ async def _login_headless_page(page, login_url: str, username: str, password: st
     err_loc = page.locator(".alert-danger, .swal2-error")
     dash_loc = page.locator(f"{SEL_DASHBOARD}, .c-header, .c-sidebar")
 
-    deadline = asyncio.get_running_loop().time() + 12.0
+    deadline = asyncio.get_running_loop().time() + 20.0
     while asyncio.get_running_loop().time() < deadline:
         remaining_ms = max(500, int((deadline - asyncio.get_running_loop().time()) * 1000))
         try:
@@ -1962,6 +2074,8 @@ async def fetch_rdm_classes(
     username: str,
     password: str,
     headless: bool = True,
+    tahun_ajaran: str = "",
+    semester: str = "",
 ) -> List[Dict[str, Any]]:
     """Login to RDM as Proktor and fetch the list of Tingkat and Kelas from /apps/proktor/cetakrapor."""
     if not username or not password:
@@ -1974,7 +2088,14 @@ async def fetch_rdm_classes(
         page = await browser.new_page()
         page.set_default_timeout(25000)
         await page.set_viewport_size({"width": 1280, "height": 800})
-        await _login_headless_page(page, login_url, username, password)
+        await _login_headless_page(
+            page,
+            login_url,
+            username,
+            password,
+            tahun_ajaran=tahun_ajaran,
+            semester=semester,
+        )
 
         current_url = page.url or ""
         is_proktor = "/proktor" in current_url
@@ -2096,17 +2217,31 @@ async def download_cetak_rapor_from_rdm(
     max_workers: int = 2,
     skip_existing: bool = True,
     reset_every_n_classes: int = 5,
+    tahun_ajaran: str = "",
+    semester: str = "",
 ) -> Dict[str, Any]:
     """
     Download Cetak Rapor batch (Rapor, Nilai, Sampul, Identitas, Legger) from /apps/proktor/cetakrapor.
-    Supports auto-skip (resume), periodic browser context reset + auto re-login, and parallel workers.
+    Supports past academic year/semester selection, auto-skip (resume), periodic browser context reset + auto re-login, and parallel workers.
     """
     if not username or not password:
         raise ValueError("Username dan Password wajib diisi.")
     if not doc_types:
         raise ValueError("Pilih minimal satu jenis dokumen untuk diunduh.")
 
+    ta_clean = _normalize_period_choice(tahun_ajaran)
+    sem_clean = _normalize_period_choice(semester)
+
     output_dir = Path(output_dir)
+    if ta_clean or sem_clean:
+        period_parts = []
+        if ta_clean:
+            period_parts.append(re.sub(r'[\\/:*?"<>|\s]+', "-", ta_clean).strip("-"))
+        if sem_clean:
+            period_parts.append(re.sub(r'[\\/:*?"<>|\s]+', "_", sem_clean).strip("_"))
+        period_folder = "_".join(p for p in period_parts if p)
+        if period_folder:
+            output_dir = output_dir / period_folder
     output_dir.mkdir(parents=True, exist_ok=True)
 
     pw = await async_playwright().start()
@@ -2154,7 +2289,14 @@ async def download_cetak_rapor_from_rdm(
         ctx = await browser.new_context(viewport={"width": 1280, "height": 800})
         pg = await ctx.new_page()
         pg.set_default_timeout(35000)
-        await _login_headless_page(pg, login_url, username, password)
+        await _login_headless_page(
+            pg,
+            login_url,
+            username,
+            password,
+            tahun_ajaran=ta_clean,
+            semester=sem_clean,
+        )
 
         resolved_url = target_url
         if not resolved_url:

@@ -944,6 +944,9 @@ class RDMGuiApp(ctk.CTk):
         self.dl_output_dir_var = tk.StringVar(value=str(DATA_DIR / "Download_RDM"))
         self.dl_headless_var = tk.BooleanVar(value=True)
         self.dl_folder_struct_var = tk.StringVar(value="Per Jenis Dokumen")
+        self.dl_tahun_var = tk.StringVar(value="Otomatis (Aktif)")
+        self.dl_semester_var = tk.StringVar(value="Otomatis (Aktif)")
+        self.dl_periods_loaded = False
         self.dl_scope_var = tk.StringVar(value="all")
         self.dl_doc_vars: Dict[str, tk.BooleanVar] = {
             "rapor": tk.BooleanVar(value=True),
@@ -1235,6 +1238,9 @@ class RDMGuiApp(ctk.CTk):
                 btn.configure(fg_color=("#1f6aa5", "#1f6aa5"), text_color="white")
             else:
                 btn.configure(fg_color=("gray82", "gray24"), text_color=("gray15", "gray90"))
+
+        if page_key == "download" and not self.dl_periods_loaded and self.env_login_url.get().strip():
+            self._dl_start_fetch_periods(silent=True)
 
     def _toggle_appearance(self):
         ctk.set_appearance_mode("Dark" if self.dark_mode_var.get() else "Light")
@@ -1703,7 +1709,7 @@ class RDMGuiApp(ctk.CTk):
         ).pack(side="left")
 
         opt_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
-        opt_row.grid(row=2, column=0, columnspan=3, padx=16, pady=(4, 10), sticky="ew")
+        opt_row.grid(row=2, column=0, columnspan=3, padx=16, pady=(4, 4), sticky="ew")
 
         ctk.CTkLabel(opt_row, text="Struktur Folder:", font=self.font_body).pack(side="left", padx=(0, 8))
         ctk.CTkOptionMenu(
@@ -1721,6 +1727,46 @@ class RDMGuiApp(ctk.CTk):
             font=self.font_body,
             variable=self.dl_headless_var,
         ).pack(side="left")
+
+        period_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
+        period_row.grid(row=3, column=0, columnspan=3, padx=16, pady=(2, 10), sticky="ew")
+
+        ctk.CTkLabel(period_row, text="Tahun Pelajaran:", font=self.font_body).pack(side="left", padx=(0, 8))
+        self.dl_tahun_menu = ctk.CTkOptionMenu(
+            period_row,
+            values=["Otomatis (Aktif)"],
+            variable=self.dl_tahun_var,
+            width=165,
+            height=30,
+            font=self.font_body,
+            command=self._dl_on_period_change,
+        )
+        self.dl_tahun_menu.pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(period_row, text="Semester:", font=self.font_body).pack(side="left", padx=(0, 8))
+        self.dl_semester_menu = ctk.CTkOptionMenu(
+            period_row,
+            values=["Otomatis (Aktif)", "Ganjil", "Genap"],
+            variable=self.dl_semester_var,
+            width=145,
+            height=30,
+            font=self.font_body,
+            command=self._dl_on_period_change,
+        )
+        self.dl_semester_menu.pack(side="left", padx=(0, 12))
+
+        self.btn_dl_refresh_periods = ctk.CTkButton(
+            period_row,
+            text="↻ Muat Tahun",
+            width=112,
+            height=30,
+            font=self.font_small,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=lambda: self._dl_start_fetch_periods(silent=False),
+        )
+        self.btn_dl_refresh_periods.pack(side="left")
 
         # Card 2: Document Selection
         card_doc = ctk.CTkFrame(page, corner_radius=12)
@@ -3196,6 +3242,47 @@ class RDMGuiApp(ctk.CTk):
         self.dl_log_text.see("end")
         self.dl_log_text.configure(state="disabled")
 
+    def _dl_on_period_change(self, _value=None):
+        """Reset cached class list when Tahun Pelajaran or Semester changes."""
+        if self.dl_classes_data:
+            self.dl_classes_data = []
+            self.dl_class_vars.clear()
+            self._dl_render_classes()
+            ta_lbl = self.dl_tahun_var.get()
+            sem_lbl = self.dl_semester_var.get()
+            self._dl_append_log(
+                f"[INFO] Periode diubah ke {ta_lbl} / {sem_lbl}. Klik '↻ Ambil Daftar Kelas' jika ingin memilih kelas tertentu."
+            )
+
+    def _dl_start_fetch_periods(self, silent: bool = False):
+        login_url = self.env_login_url.get().strip()
+        if not login_url:
+            if not silent:
+                messagebox.showerror(
+                    "URL RDM Kosong",
+                    "Isi Login URL di menu 'Pengaturan Akun' terlebih dahulu.",
+                )
+                self._show_page("settings")
+            return
+
+        self.btn_dl_refresh_periods.configure(state="disabled", text="⏳ Memuat...")
+        if not silent:
+            self.dl_status_var.set("Mengambil daftar Tahun Pelajaran dari server RDM...")
+            self._dl_append_log(f"[INFO] Mengambil daftar Tahun Pelajaran & Semester dari {login_url}...")
+
+        threading.Thread(
+            target=self._dl_fetch_periods_worker,
+            args=(login_url, silent),
+            daemon=True,
+        ).start()
+
+    def _dl_fetch_periods_worker(self, login_url: str, silent: bool):
+        try:
+            data = rdm_main.fetch_rdm_period_options(login_url)
+            self.log_queue.put(("dl_periods_ok", data, silent))
+        except Exception as exc:
+            self.log_queue.put(("dl_periods_err", str(exc), silent))
+
     def _dl_start_fetch_classes(self):
         if self.is_running or self.dl_is_running:
             messagebox.showwarning("Sedang Berjalan", "Tunggu proses yang sedang berjalan selesai terlebih dahulu.")
@@ -3212,19 +3299,32 @@ class RDMGuiApp(ctk.CTk):
             self._show_page("settings")
             return
 
+        tahun_ajaran = self.dl_tahun_var.get().strip()
+        semester = self.dl_semester_var.get().strip()
+
         rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
         self.btn_dl_fetch_classes.configure(state="disabled", text="⏳ Memuat...")
         self.dl_progress.start()
-        self.dl_status_var.set("Login ke RDM dan mengambil daftar kelas...")
-        self._dl_append_log(f"[INFO] Mengambil daftar kelas dari RDM untuk akun {username}...")
+        self.dl_status_var.set(f"Login ke RDM ({tahun_ajaran} / {semester}) dan mengambil daftar kelas...")
+        self._dl_append_log(
+            f"[INFO] Mengambil daftar kelas dari RDM untuk akun {username} ({tahun_ajaran} | {semester})..."
+        )
 
         threading.Thread(
             target=self._dl_fetch_classes_worker,
-            args=(login_url, username, password, self.dl_headless_var.get()),
+            args=(login_url, username, password, self.dl_headless_var.get(), tahun_ajaran, semester),
             daemon=True,
         ).start()
 
-    def _dl_fetch_classes_worker(self, login_url: str, username: str, password: str, headless: bool):
+    def _dl_fetch_classes_worker(
+        self,
+        login_url: str,
+        username: str,
+        password: str,
+        headless: bool,
+        tahun_ajaran: str = "",
+        semester: str = "",
+    ):
         try:
             classes = asyncio.run(
                 rdm_main.fetch_rdm_classes(
@@ -3232,6 +3332,8 @@ class RDMGuiApp(ctk.CTk):
                     username=username,
                     password=password,
                     headless=headless,
+                    tahun_ajaran=tahun_ajaran,
+                    semester=semester,
                 )
             )
             self.log_queue.put(("dl_fetch_ok", classes, None))
@@ -3277,6 +3379,8 @@ class RDMGuiApp(ctk.CTk):
         out_dir = Path(out_dir_str)
         folder_struct = "class" if self.dl_folder_struct_var.get() == "Per Kelas" else "doc_type"
         headless = self.dl_headless_var.get()
+        tahun_ajaran = self.dl_tahun_var.get().strip()
+        semester = self.dl_semester_var.get().strip()
 
         rdm_main.BROWSER_CHANNEL = self.browser_choice_var.get().strip().lower()
         self.dl_is_running = True
@@ -3285,14 +3389,25 @@ class RDMGuiApp(ctk.CTk):
         self.btn_dl_stop.configure(state="normal")
         self.btn_dl_fetch_classes.configure(state="disabled")
         self.dl_progress.start()
-        self.dl_status_var.set("Memulai proses pengunduhan dari RDM...")
+        self.dl_status_var.set(f"Memulai proses pengunduhan ({tahun_ajaran} / {semester})...")
         self._dl_append_log(
-            f"[INFO] Memulai download ({', '.join(doc_types)}) ke folder: {out_dir}"
+            f"[INFO] Memulai download ({', '.join(doc_types)}) | Periode: {tahun_ajaran} / {semester} -> {out_dir}"
         )
 
         threading.Thread(
             target=self._dl_download_worker,
-            args=(login_url, username, password, out_dir, doc_types, selected_classes, folder_struct, headless),
+            args=(
+                login_url,
+                username,
+                password,
+                out_dir,
+                doc_types,
+                selected_classes,
+                folder_struct,
+                headless,
+                tahun_ajaran,
+                semester,
+            ),
             daemon=True,
         ).start()
 
@@ -3314,6 +3429,8 @@ class RDMGuiApp(ctk.CTk):
         selected_classes: Optional[List[Dict[str, Any]]],
         folder_structure: str,
         headless: bool,
+        tahun_ajaran: str = "",
+        semester: str = "",
     ):
         def _on_prog(idx: int, total: int, msg: str):
             self.log_queue.put(("dl_progress", msg, None))
@@ -3331,6 +3448,8 @@ class RDMGuiApp(ctk.CTk):
                     headless=headless,
                     cancel_event=self.dl_cancel_event,
                     on_progress=_on_prog,
+                    tahun_ajaran=tahun_ajaran,
+                    semester=semester,
                 )
             )
             self.log_queue.put(("dl_ok", res, None))
@@ -4005,6 +4124,38 @@ class RDMGuiApp(ctk.CTk):
                     self._append_log(f"[ERROR] Gagal Auto Legger: {payload}", "ERROR")
                     self.status_var.set("Gagal mengunduh Legger RDM.")
                     messagebox.showerror("Gagal Auto Legger", str(payload))
+                elif kind == "dl_periods_ok":
+                    self.btn_dl_refresh_periods.configure(state="normal", text="↻ Muat Tahun")
+                    self.dl_periods_loaded = True
+                    ta_list = (payload or {}).get("tahun_ajaran") or []
+                    sem_list = (payload or {}).get("semester") or []
+                    ta_values = ["Otomatis (Aktif)"] + ta_list
+                    sem_values = ["Otomatis (Aktif)"] + (sem_list or ["Ganjil", "Genap"])
+                    self.dl_tahun_menu.configure(values=ta_values)
+                    if self.dl_tahun_var.get() not in ta_values:
+                        self.dl_tahun_var.set("Otomatis (Aktif)")
+                    self.dl_semester_menu.configure(values=sem_values)
+                    if self.dl_semester_var.get() not in sem_values:
+                        self.dl_semester_var.set("Otomatis (Aktif)")
+                    if not extra:
+                        if ta_list:
+                            self._dl_append_log(
+                                f"[SUCCESS] Ditemukan {len(ta_list)} Tahun Pelajaran: {', '.join(ta_list)}.",
+                                "SUCCESS",
+                            )
+                            self.dl_status_var.set(f"{len(ta_list)} Tahun Pelajaran siap dipilih.")
+                        else:
+                            self._dl_append_log(
+                                "[WARNING] Dropdown Tahun Pelajaran tidak ditemukan di halaman login RDM.",
+                                "WARNING",
+                            )
+                            self.dl_status_var.set("Tahun Pelajaran tidak tersedia di halaman login RDM.")
+                elif kind == "dl_periods_err":
+                    self.btn_dl_refresh_periods.configure(state="normal", text="↻ Muat Tahun")
+                    if not extra:
+                        self._dl_append_log(f"[ERROR] Gagal memuat Tahun Pelajaran: {payload}", "ERROR")
+                        self.dl_status_var.set("Gagal memuat Tahun Pelajaran.")
+                        messagebox.showerror("Gagal Memuat Tahun", str(payload))
                 elif kind == "dl_fetch_ok":
                     self.dl_progress.stop()
                     self.dl_progress.set(1)
