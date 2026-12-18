@@ -1675,7 +1675,7 @@ class RDMGuiApp(ctk.CTk):
             font=self.font_h2,
         ).grid(row=0, column=0, columnspan=3, padx=16, pady=(10, 6), sticky="w")
 
-        ctk.CTkLabel(card_cfg, text="Folder Simpan", width=110, anchor="w", font=self.font_body).grid(
+        ctk.CTkLabel(card_cfg, text="Folder Simpan", width=115, anchor="w", font=self.font_body).grid(
             row=1, column=0, padx=(16, 8), pady=4, sticky="w"
         )
         ctk.CTkEntry(
@@ -1709,15 +1709,17 @@ class RDMGuiApp(ctk.CTk):
             command=self._dl_open_output_dir,
         ).pack(side="left")
 
+        ctk.CTkLabel(card_cfg, text="Struktur Folder", width=115, anchor="w", font=self.font_body).grid(
+            row=2, column=0, padx=(16, 8), pady=4, sticky="w"
+        )
         opt_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
-        opt_row.grid(row=2, column=0, columnspan=3, padx=16, pady=(4, 4), sticky="ew")
+        opt_row.grid(row=2, column=1, columnspan=2, padx=(0, 16), pady=4, sticky="ew")
 
-        ctk.CTkLabel(opt_row, text="Struktur Folder:", font=self.font_body).pack(side="left", padx=(0, 8))
         ctk.CTkOptionMenu(
             opt_row,
             values=["Per Jenis Dokumen", "Per Kelas"],
             variable=self.dl_folder_struct_var,
-            width=170,
+            width=175,
             height=30,
             font=self.font_body,
         ).pack(side="left", padx=(0, 20))
@@ -1729,20 +1731,22 @@ class RDMGuiApp(ctk.CTk):
             variable=self.dl_headless_var,
         ).pack(side="left")
 
+        ctk.CTkLabel(card_cfg, text="Tahun Pelajaran", width=115, anchor="w", font=self.font_body).grid(
+            row=3, column=0, padx=(16, 8), pady=(4, 10), sticky="w"
+        )
         period_row = ctk.CTkFrame(card_cfg, fg_color="transparent")
-        period_row.grid(row=3, column=0, columnspan=3, padx=16, pady=(2, 10), sticky="ew")
+        period_row.grid(row=3, column=1, columnspan=2, padx=(0, 16), pady=(4, 10), sticky="ew")
 
-        ctk.CTkLabel(period_row, text="Tahun Pelajaran:", font=self.font_body).pack(side="left", padx=(0, 8))
         self.dl_tahun_menu = ctk.CTkOptionMenu(
             period_row,
             values=["Otomatis (Aktif)"],
             variable=self.dl_tahun_var,
-            width=165,
+            width=175,
             height=30,
             font=self.font_body,
             command=self._dl_on_period_change,
         )
-        self.dl_tahun_menu.pack(side="left", padx=(0, 16))
+        self.dl_tahun_menu.pack(side="left", padx=(0, 20))
 
         ctk.CTkLabel(period_row, text="Semester:", font=self.font_body).pack(side="left", padx=(0, 8))
         self.dl_semester_menu = ctk.CTkOptionMenu(
@@ -1772,10 +1776,10 @@ class RDMGuiApp(ctk.CTk):
         # Card 2: Document Selection
         card_doc = ctk.CTkFrame(page, corner_radius=12)
         card_doc.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        card_doc.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        card_doc.grid_columnconfigure((0, 1, 2), weight=1)
 
         doc_hdr = ctk.CTkFrame(card_doc, fg_color="transparent")
-        doc_hdr.grid(row=0, column=0, columnspan=4, padx=16, pady=(10, 6), sticky="ew")
+        doc_hdr.grid(row=0, column=0, columnspan=3, padx=16, pady=(10, 6), sticky="ew")
         ctk.CTkLabel(doc_hdr, text="2. Pilih Dokumen RDM (Cetak Rapor Proktor)", font=self.font_h2).pack(side="left")
         ctk.CTkButton(
             doc_hdr,
@@ -1811,10 +1815,10 @@ class RDMGuiApp(ctk.CTk):
             ("template_rdm", "📝 Template RDM (.xlsx)"),
             ("biodata_siswa", "👤 Biodata Siswa (.xlsx)"),
         ]
-        total_doc_rows = (len(doc_items) + 3) // 4
+        total_doc_rows = (len(doc_items) + 2) // 3
         for idx, (key, text_lbl) in enumerate(doc_items):
-            r_pos = 1 + (idx // 4)
-            c_pos = idx % 4
+            r_pos = 1 + (idx // 3)
+            c_pos = idx % 3
             pad_b = (0, 10) if r_pos == total_doc_rows else (0, 4)
             ctk.CTkCheckBox(
                 card_doc,
