@@ -957,6 +957,7 @@ class RDMGuiApp(ctk.CTk):
             "legger_excel": tk.BooleanVar(value=False),
             "legger_detail": tk.BooleanVar(value=False),
             "template_rdm": tk.BooleanVar(value=False),
+            "biodata_siswa": tk.BooleanVar(value=False),
         }
         self.dl_classes_data: List[Dict[str, Any]] = []
         self.dl_class_vars: Dict[str, tk.BooleanVar] = {}
@@ -1808,11 +1809,13 @@ class RDMGuiApp(ctk.CTk):
             ("legger_excel", "📗 Legger Excel (.xlsx)"),
             ("legger_detail", "📊 Legger Detail Per Mapel (.xlsx)"),
             ("template_rdm", "📝 Template RDM (.xlsx)"),
+            ("biodata_siswa", "👤 Biodata Siswa (.xlsx)"),
         ]
+        total_doc_rows = (len(doc_items) + 3) // 4
         for idx, (key, text_lbl) in enumerate(doc_items):
             r_pos = 1 + (idx // 4)
             c_pos = idx % 4
-            pad_b = (0, 10) if r_pos == 2 else (0, 4)
+            pad_b = (0, 10) if r_pos == total_doc_rows else (0, 4)
             ctk.CTkCheckBox(
                 card_doc,
                 text=text_lbl,

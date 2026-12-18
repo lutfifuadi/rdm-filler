@@ -11,7 +11,7 @@ import argparse
 import sys
 import threading
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from playwright.async_api import async_playwright
 from dotenv import load_dotenv
 import os
@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.13"
+__version__ = "1.0.14"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -2203,6 +2203,170 @@ async def fetch_rdm_classes(
         await pw.stop()
 
 
+BIODATA_EXCEL_COLUMNS: List[Tuple[str, str, bool]] = [
+    ("No", "no", False),
+    ("Tingkat", "tingkat", False),
+    ("Kelas", "kelas", False),
+    ("NIS", "nis", True),
+    ("NISN", "nisn", True),
+    ("NIK", "nik", True),
+    ("Nama Lengkap", "nama", False),
+    ("L/P", "jk", False),
+    ("Tempat Lahir", "tempat_lahir", False),
+    ("Tanggal Lahir", "tgl_lahir", False),
+    ("Agama", "agama", False),
+    ("Status Keluarga", "status_keluarga", False),
+    ("Anak Ke", "anak_ke", False),
+    ("Alamat", "alamat", False),
+    ("No. HP / Telp", "hp", True),
+    ("Sekolah Asal", "sekolah_asal", False),
+    ("Diterima Di Kelas", "diterima_kelas", False),
+    ("Tanggal Diterima", "diterima_tgl", False),
+    ("Nama Ayah", "nama_ayah", False),
+    ("NIK Ayah", "nik_ayah", True),
+    ("Pekerjaan Ayah", "pekerjaan_ayah", False),
+    ("Nama Ibu", "nama_ibu", False),
+    ("NIK Ibu", "nik_ibu", True),
+    ("Pekerjaan Ibu", "pekerjaan_ibu", False),
+    ("Alamat Orang Tua", "alamat_ortu", False),
+    ("No. HP Orang Tua", "hp_ortu", True),
+    ("Nama Wali", "nama_wali", False),
+    ("Pekerjaan Wali", "pekerjaan_wali", False),
+    ("Alamat Wali", "alamat_wali", False),
+    ("No. HP Wali", "hp_wali", True),
+]
+
+
+def _pick_biodata_val(sources: List[Dict[str, Any]], keys: List[str]) -> str:
+    """Return the first non-empty string value from candidate dicts and keys."""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k in keys:
+            val = src.get(k)
+            if val is None:
+                continue
+            s = str(val).strip()
+            if s and s.lower() not in ("none", "null"):
+                return s
+    return ""
+
+
+def _extract_student_biodata_row(
+    st: Dict[str, Any],
+    tingkat_nama: str,
+    nama_kelas: str,
+    ident_data: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Normalize a student biodata record from RDM datasiswa/identitas payloads."""
+    sources: List[Dict[str, Any]] = []
+    if isinstance(ident_data, dict):
+        if isinstance(ident_data.get("siswa"), dict):
+            sources.append(ident_data["siswa"])
+        sources.append(ident_data)
+    sources.append(st or {})
+
+    jk_raw = _pick_biodata_val(sources, ["siswa_gender", "siswa_jk", "jk", "jenis_kelamin", "gender"])
+    jk_upper = jk_raw.upper()
+    if jk_upper.startswith("L"):
+        jk_norm = "L"
+    elif jk_upper.startswith("P"):
+        jk_norm = "P"
+    else:
+        jk_norm = jk_raw
+
+    return {
+        "tingkat": tingkat_nama or _pick_biodata_val(sources, ["tingkat_nama", "tingkat"]),
+        "kelas": nama_kelas or _pick_biodata_val(sources, ["nama_kelas", "kelas_nama", "kelas", "rombel"]),
+        "nis": _pick_biodata_val(sources, ["siswa_nis", "nis", "nis_lokal"]),
+        "nisn": _pick_biodata_val(sources, ["siswa_nisn", "nisn"]),
+        "nik": _pick_biodata_val(sources, ["siswa_nik", "nik"]),
+        "nama": _pick_biodata_val(sources, ["siswa_nama", "nama_siswa", "nama"]),
+        "jk": jk_norm,
+        "tempat_lahir": _pick_biodata_val(sources, ["siswa_tempat", "tempat_lahir", "tmp_lahir", "siswa_tmp_lahir"]),
+        "tgl_lahir": _pick_biodata_val(sources, ["siswa_tgllahir", "siswa_tgl_lahir", "tgl_lahir", "tanggal_lahir"]),
+        "agama": _pick_biodata_val(sources, ["siswa_agama", "agama"]),
+        "status_keluarga": _pick_biodata_val(sources, ["siswa_status", "status_keluarga", "status_dalam_keluarga"]),
+        "anak_ke": _pick_biodata_val(sources, ["siswa_anakke", "siswa_anak_ke", "anak_ke"]),
+        "alamat": _pick_biodata_val(sources, ["siswa_alamat", "alamat", "alamat_siswa"]),
+        "hp": _pick_biodata_val(sources, ["siswa_telpon", "siswa_hp", "siswa_nohp", "hp", "no_hp", "telpon"]),
+        "sekolah_asal": _pick_biodata_val(sources, ["sekolah_asal", "siswa_sekolah_asal", "asal_sekolah"]),
+        "diterima_kelas": _pick_biodata_val(sources, ["diterima_kelas", "siswa_diterima_kelas", "kelas_diterima"]),
+        "diterima_tgl": _pick_biodata_val(sources, ["diterima_tgl", "siswa_diterima_tgl", "tgl_diterima"]),
+        "nama_ayah": _pick_biodata_val(sources, ["ayah_nama", "nama_ayah", "siswa_ayah"]),
+        "nik_ayah": _pick_biodata_val(sources, ["ayah_nik", "nik_ayah"]),
+        "pekerjaan_ayah": _pick_biodata_val(sources, ["ayah_pekerjaan", "pekerjaan_ayah", "ayah_kerja"]),
+        "nama_ibu": _pick_biodata_val(sources, ["ibu_nama", "nama_ibu", "siswa_ibu"]),
+        "nik_ibu": _pick_biodata_val(sources, ["ibu_nik", "nik_ibu"]),
+        "pekerjaan_ibu": _pick_biodata_val(sources, ["ibu_pekerjaan", "pekerjaan_ibu", "ibu_kerja"]),
+        "alamat_ortu": _pick_biodata_val(sources, ["ortu_alamat", "alamat_ortu"]),
+        "hp_ortu": _pick_biodata_val(sources, ["ortu_telpon", "ortu_hp", "hp_ortu", "telpon_ortu"]),
+        "nama_wali": _pick_biodata_val(sources, ["wali_nama", "nama_wali"]),
+        "pekerjaan_wali": _pick_biodata_val(sources, ["wali_pekerjaan", "pekerjaan_wali", "wali_kerja"]),
+        "alamat_wali": _pick_biodata_val(sources, ["wali_alamat", "alamat_wali"]),
+        "hp_wali": _pick_biodata_val(sources, ["wali_telpon", "wali_hp", "hp_wali", "telpon_wali"]),
+    }
+
+
+def _write_biodata_excel(rows: List[Dict[str, str]], dest_path: Path, sheet_title: str = "Biodata Siswa") -> None:
+    """Write formatted student biodata rows (with Tingkat & Kelas) to an .xlsx workbook."""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    clean_title = re.sub(r"[\\/*?:\[\]]+", "_", sheet_title).strip("_")[:31] or "Biodata Siswa"
+    ws.title = clean_title
+
+    headers = [col[0] for col in BIODATA_EXCEL_COLUMNS]
+    ws.append(headers)
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    thin_side = Side(style="thin", color="D0D7DE")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = cell_border
+    ws.row_dimensions[1].height = 24
+
+    max_lens = [len(h) for h in headers]
+    for idx_r, row_dict in enumerate(rows, start=1):
+        excel_row = idx_r + 1
+        vals: List[Any] = []
+        for c_i, (_hdr, key, is_text_id) in enumerate(BIODATA_EXCEL_COLUMNS):
+            val: Any = idx_r if key == "no" else (row_dict.get(key) or "")
+            vals.append(val)
+            s_len = len(str(val))
+            if s_len > max_lens[c_i]:
+                max_lens[c_i] = s_len
+        ws.append(vals)
+
+        for c_i, (_hdr, key, is_text_id) in enumerate(BIODATA_EXCEL_COLUMNS, start=1):
+            cell = ws.cell(row=excel_row, column=c_i)
+            cell.border = cell_border
+            if is_text_id:
+                cell.number_format = "@"
+            if key in ("no", "tingkat", "jk", "anak_ke"):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    for c_i, width_val in enumerate(max_lens, start=1):
+        col_letter = get_column_letter(c_i)
+        ws.column_dimensions[col_letter].width = max(8, min(42, width_val + 4))
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(rows) + 1)}"
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(dest_path)
+
+
 async def download_cetak_rapor_from_rdm(
     login_url: str,
     username: str,
@@ -2247,6 +2411,8 @@ async def download_cetak_rapor_from_rdm(
     pw = await async_playwright().start()
     browser = None
     downloaded_files: List[str] = []
+    all_biodata_rows: List[Dict[str, str]] = []
+    biodata_lock = asyncio.Lock()
     classes_processed = 0
     skipped_count = 0
 
@@ -2259,6 +2425,7 @@ async def download_cetak_rapor_from_rdm(
         "legger_excel": "Legger_Excel",
         "legger_detail": "Legger_Detail",
         "template_rdm": "Template_RDM",
+        "biodata_siswa": "Biodata_Siswa",
     }
 
     def _get_target_dir(doc_type: str, safe_cls: str) -> Path:
@@ -2278,6 +2445,9 @@ async def download_cetak_rapor_from_rdm(
             return p.exists() and p.stat().st_size > 0
         if doc_type == "legger_detail":
             p = target_dir / f"Legger_Detail_{safe_cls}.xlsx"
+            return p.exists() and p.stat().st_size > 0
+        if doc_type == "biodata_siswa":
+            p = target_dir / f"Biodata_Siswa_{safe_cls}.xlsx"
             return p.exists() and p.stat().st_size > 0
         single_p = target_dir / f"{doc_label}_{safe_cls}.pdf"
         part1_p = target_dir / f"{doc_label}_{safe_cls}_part1.pdf"
@@ -2852,6 +3022,131 @@ async def download_cetak_rapor_from_rdm(
                                     on_progress(idx_c, total_classes, f"Gagal membuat Legger Detail {nama_kelas}: {ld_exc}")
                             continue
 
+                        # A3. Handle Biodata Siswa Lengkap dengan Kelas (.xlsx)
+                        if doc_type == "biodata_siswa":
+                            try:
+                                tingkat_nama_cls = str(cls_info.get("tingkat_nama") or "").strip()
+                                students_list = await pg.evaluate(
+                                    """async ([kid, tid]) => {
+                                        const dsUrl = new URL('/proktor/siswa/datasiswa', window.location.origin).href;
+                                        const dsResp = await fetch(dsUrl, {
+                                            method: 'POST',
+                                            headers: {
+                                                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                                                'X-Requested-With': 'XMLHttpRequest'
+                                            },
+                                            body: `kelas_id=${encodeURIComponent(kid)}&tingkat_id=${encodeURIComponent(tid)}`,
+                                            signal: AbortSignal.timeout(20000)
+                                        });
+                                        if (!dsResp.ok) throw new Error('Gagal membaca daftar siswa dari RDM');
+                                        const dsJson = await dsResp.json();
+                                        return Array.isArray(dsJson) ? dsJson : (dsJson.data || dsJson.siswa || []);
+                                    }""",
+                                    [kelas_id, tingkat_id],
+                                )
+
+                                detail_keys = {
+                                    "siswa_tempat", "tempat_lahir", "tmp_lahir",
+                                    "siswa_alamat", "alamat", "ayah_nama", "nama_ayah",
+                                    "ibu_nama", "nama_ibu", "siswa_nik", "nik",
+                                }
+                                sample_st = students_list[0] if students_list else {}
+                                has_inline_detail = any(
+                                    str(sample_st.get(k) or "").strip() not in ("", "None", "null")
+                                    for k in detail_keys
+                                )
+
+                                cls_biodata_rows: List[Dict[str, str]] = []
+                                total_st = len(students_list or [])
+                                ident_endpoint: Optional[str] = None
+
+                                for idx_s, st in enumerate(students_list or [], start=1):
+                                    if cancel_event and cancel_event.is_set():
+                                        raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+
+                                    ident_data = None
+                                    if not has_inline_detail:
+                                        sid = str(st.get("siswa_id") or st.get("id") or "")
+                                        if sid:
+                                            st_name = st.get("siswa_nama") or st.get("nama") or sid
+                                            if on_progress:
+                                                on_progress(
+                                                    idx_c,
+                                                    total_classes,
+                                                    f"[{safe_cls}] Mengambil biodata {idx_s}/{total_st}: {st_name}",
+                                                )
+                                            endpoints = [ident_endpoint] if ident_endpoint else ["/cetak/data/identitas", "/cetak/data/rapor"]
+                                            for _retry in range(2):
+                                                try:
+                                                    res_probe = await asyncio.wait_for(
+                                                        pg.evaluate(
+                                                            """async ([kid, sid, eps]) => {
+                                                                for (const ep of eps) {
+                                                                    try {
+                                                                        const u = new URL(ep, window.location.origin).href;
+                                                                        const r = await fetch(u, {
+                                                                            method: 'POST',
+                                                                            headers: {
+                                                                                'Content-Type': 'application/json',
+                                                                                'X-Requested-With': 'XMLHttpRequest'
+                                                                            },
+                                                                            body: JSON.stringify({ kelas_id: String(kid), siswa_id: String(sid) }),
+                                                                            signal: AbortSignal.timeout(15000)
+                                                                        });
+                                                                        if (r.ok) {
+                                                                            const j = await r.json();
+                                                                            const d = j && (j.data || j);
+                                                                            if (d && typeof d === 'object') {
+                                                                                return { ep, data: d };
+                                                                            }
+                                                                        }
+                                                                    } catch (e) {}
+                                                                }
+                                                                return null;
+                                                            }""",
+                                                            [kelas_id, sid, endpoints],
+                                                        ),
+                                                        timeout=20.0,
+                                                    )
+                                                    if res_probe and isinstance(res_probe, dict):
+                                                        ident_endpoint = res_probe.get("ep") or ident_endpoint
+                                                        ident_data = res_probe.get("data")
+                                                    break
+                                                except Exception:
+                                                    await asyncio.sleep(0.4)
+
+                                    row_obj = _extract_student_biodata_row(
+                                        st,
+                                        tingkat_nama=tingkat_nama_cls,
+                                        nama_kelas=nama_kelas,
+                                        ident_data=ident_data,
+                                    )
+                                    cls_biodata_rows.append(row_obj)
+
+                                if cls_biodata_rows:
+                                    dest = target_dir / f"Biodata_Siswa_{safe_cls}.xlsx"
+                                    _write_biodata_excel(cls_biodata_rows, dest, sheet_title=safe_cls)
+                                    downloaded_files.append(str(dest))
+                                    async with biodata_lock:
+                                        all_biodata_rows.extend(cls_biodata_rows)
+                                    if on_progress:
+                                        on_progress(
+                                            idx_c,
+                                            total_classes,
+                                            f"[{idx_c}/{total_classes}] Tersimpan: {dest.name} ({len(cls_biodata_rows)} siswa)",
+                                        )
+                                else:
+                                    if on_progress:
+                                        on_progress(
+                                            idx_c,
+                                            total_classes,
+                                            f"[{idx_c}/{total_classes}] Tidak ada data biodata siswa untuk {nama_kelas}.",
+                                        )
+                            except Exception as bd_exc:
+                                if on_progress:
+                                    on_progress(idx_c, total_classes, f"Gagal membuat Biodata Siswa {nama_kelas}: {bd_exc}")
+                            continue
+
                         # B. Handle Legger Excel (.xlsx)
                         if doc_type == "legger_excel":
                             try:
@@ -3084,6 +3379,25 @@ async def download_cetak_rapor_from_rdm(
                     t.cancel()
             await asyncio.gather(*worker_tasks, return_exceptions=True)
             raise
+
+        if "biodata_siswa" in doc_types and all_biodata_rows:
+            all_biodata_rows.sort(
+                key=lambda r: (
+                    (r.get("tingkat") or "").lower(),
+                    (r.get("kelas") or "").lower(),
+                    (r.get("nama") or "").lower(),
+                )
+            )
+            combined_dir = output_dir if folder_structure == "class" else (output_dir / "Biodata_Siswa")
+            combined_dest = combined_dir / "Biodata_Siswa_Lengkap.xlsx"
+            _write_biodata_excel(all_biodata_rows, combined_dest, sheet_title="Biodata Siswa")
+            downloaded_files.append(str(combined_dest))
+            if on_progress:
+                on_progress(
+                    total_classes,
+                    total_classes,
+                    f"Tersimpan file gabungan: {combined_dest.name} ({len(all_biodata_rows)} siswa)",
+                )
 
         return {
             "output_dir": str(output_dir),
