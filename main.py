@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.15"
+__version__ = "1.0.16"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -2367,6 +2367,751 @@ def _write_biodata_excel(rows: List[Dict[str, str]], dest_path: Path, sheet_titl
     wb.save(dest_path)
 
 
+GURU_EXCEL_COLUMNS: List[Tuple[str, str, bool]] = [
+    ("No", "no", False),
+    ("Status", "status", False),
+    ("Nama Lengkap", "nama", False),
+    ("Gelar Depan", "gelar_depan", False),
+    ("Gelar Belakang", "gelar_belakang", False),
+    ("NIP", "nip", True),
+    ("NUPTK", "nuptk", True),
+    ("NPK / PegID", "npk", True),
+    ("NIK", "nik", True),
+    ("NRG", "nrg", True),
+    ("L/P", "jk", False),
+    ("Tempat Lahir", "tempat_lahir", False),
+    ("Tanggal Lahir", "tgl_lahir", False),
+    ("Agama", "agama", False),
+    ("Status Kepegawaian", "status_pegawai", False),
+    ("Pangkat / Golongan", "golongan", False),
+    ("Jabatan / Tugas", "jabatan", False),
+    ("Mata Pelajaran", "mapel", False),
+    ("Wali Kelas", "wali_kelas", False),
+    ("Pendidikan Terakhir", "pendidikan", False),
+    ("Jurusan / Prodi", "jurusan", False),
+    ("Sertifikasi", "sertifikasi", False),
+    ("TMT", "tmt", False),
+    ("Alamat", "alamat", False),
+    ("No. HP / Telp", "hp", True),
+    ("Email", "email", False),
+    ("Username RDM", "username", True),
+]
+
+
+def _normalize_list_or_text(val: Any) -> str:
+    """Flatten string, list of strings, or list of dicts into a clean comma-separated string."""
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        s = re.sub(r"<[^>]+>", " ", val)
+        s = re.sub(r"\s+", " ", s).strip()
+        return "" if s.lower() in ("none", "null", "-") else s
+    if isinstance(val, (int, float, bool)):
+        return str(val).strip()
+    if isinstance(val, list):
+        parts: List[str] = []
+        for item in val:
+            if isinstance(item, dict):
+                txt = _pick_biodata_val(
+                    [item],
+                    ["nama_mapel", "mapel_nama", "nama_kelas", "kelas_nama", "nama", "label", "text", "title"],
+                )
+                if txt and txt not in parts:
+                    parts.append(txt)
+            else:
+                txt = _normalize_list_or_text(item)
+                if txt and txt not in parts:
+                    parts.append(txt)
+        return ", ".join(parts)
+    if isinstance(val, dict):
+        return _pick_biodata_val([val], ["nama", "label", "text", "title", "value"])
+    return str(val).strip()
+
+
+def _is_teacher_active(sources: List[Dict[str, Any]], dom_text: str = "") -> Tuple[bool, str]:
+    """Determine whether a teacher record is active (status aktif) from JSON fields or DOM text."""
+    status_keys = [
+        "guru_status",
+        "status_aktif",
+        "sts_aktif",
+        "is_active",
+        "is_aktif",
+        "aktif",
+        "active",
+        "gtk_status",
+        "status_guru",
+        "status",
+    ]
+    kepeg_tokens = ("pns", "pppk", "honorer", "honor", "gtt", "gty", "non-pns", "non pns", "kontrak", "tetap", "cpns")
+    inactive_tokens = ("tidak aktif", "nonaktif", "non-aktif", "non aktif", "inactive", "pensiun", "mutasi", "resign", "keluar", "meninggal", "berhenti", "cuti")
+
+    raw_val: Any = None
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k in status_keys:
+            if k in src and src[k] is not None and str(src[k]).strip() != "":
+                candidate = str(src[k]).strip()
+                cand_low = re.sub(r"<[^>]+>", " ", candidate).strip().lower()
+                # Skip employment-type values stored under generic "status" key
+                if k == "status" and any(tok in cand_low for tok in kepeg_tokens) and "aktif" not in cand_low:
+                    continue
+                raw_val = src[k]
+                break
+        if raw_val is not None:
+            break
+
+    if raw_val is not None:
+        if isinstance(raw_val, bool):
+            return (True, "Aktif") if raw_val else (False, "Nonaktif")
+        if isinstance(raw_val, (int, float)):
+            return (True, "Aktif") if int(raw_val) == 1 else (False, "Nonaktif")
+        clean = re.sub(r"<[^>]+>", " ", str(raw_val))
+        clean = re.sub(r"\s+", " ", clean).strip()
+        low = clean.lower()
+        if any(tok in low for tok in inactive_tokens) or low in ("0", "false", "no", "tidak", "tdk", "n", "non"):
+            return (False, clean if clean and clean != "0" else "Nonaktif")
+        if "aktif" in low or low in ("1", "true", "yes", "ya", "y", "on", "active"):
+            return (True, "Aktif")
+        return (True, clean)
+
+    if dom_text:
+        d_low = re.sub(r"\s+", " ", dom_text).strip().lower()
+        if any(tok in d_low for tok in inactive_tokens):
+            return (False, "Nonaktif")
+        if "aktif" in d_low or "active" in d_low:
+            return (True, "Aktif")
+
+    # Default to active when no explicit status column/flag is exposed
+    return (True, "Aktif")
+
+
+def _extract_teacher_detail_row(sources: List[Dict[str, Any]], status_label: str = "Aktif") -> Dict[str, str]:
+    """Normalize a teacher detail record from RDM guru/gtk/edit payloads."""
+    expanded: List[Dict[str, Any]] = []
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for nested_key in ("guru", "gtk", "biodata", "detail", "data", "row"):
+            nested = src.get(nested_key)
+            if isinstance(nested, dict):
+                expanded.append(nested)
+        expanded.append(src)
+
+    jk_raw = _pick_biodata_val(expanded, ["guru_gender", "guru_jk", "gtk_jk", "jk", "jenis_kelamin", "gender"])
+    jk_up = jk_raw.upper()
+    if jk_up.startswith("L") or jk_up == "1":
+        jk_norm = "L"
+    elif jk_up.startswith("P") or jk_up == "2":
+        jk_norm = "P"
+    else:
+        jk_norm = jk_raw
+
+    gelar_depan = _pick_biodata_val(expanded, ["guru_gelar_depan", "gelar_depan", "gelar_dpn"])
+    gelar_belakang = _pick_biodata_val(expanded, ["guru_gelar_belakang", "guru_gelar", "gelar_belakang", "gelar_blk", "gelar"])
+    nama_raw = _pick_biodata_val(expanded, ["guru_nama", "nama_guru", "gtk_nama", "nama_lengkap", "nama"])
+
+    mapel_val = ""
+    for src in expanded:
+        for mk in ("mapel", "guru_mapel", "mata_pelajaran", "mapel_ampu", "mengajar", "tugas_mapel"):
+            if mk in src and src[mk]:
+                mapel_val = _normalize_list_or_text(src[mk])
+                if mapel_val:
+                    break
+        if mapel_val:
+            break
+
+    wali_val = ""
+    for src in expanded:
+        for wk in ("wali_kelas", "walas", "guru_walas", "kelas_wali", "nama_kelas_wali"):
+            if wk in src and src[wk]:
+                wali_val = _normalize_list_or_text(src[wk])
+                if wali_val:
+                    break
+        if wali_val:
+            break
+
+    jabatan_val = _pick_biodata_val(
+        expanded,
+        ["guru_jabatan", "jabatan", "tugas_tambahan", "guru_tugas", "gtk_jabatan", "role", "level_nama", "jenis_ptk"],
+    )
+
+    return {
+        "status": status_label,
+        "nama": re.sub(r"<[^>]+>", " ", nama_raw).strip(),
+        "gelar_depan": gelar_depan,
+        "gelar_belakang": gelar_belakang,
+        "nip": _pick_biodata_val(expanded, ["guru_nip", "nip", "gtk_nip"]),
+        "nuptk": _pick_biodata_val(expanded, ["guru_nuptk", "nuptk", "gtk_nuptk"]),
+        "npk": _pick_biodata_val(expanded, ["guru_npk", "npk", "pegid", "guru_pegid", "id_pegawai", "npk_pegid"]),
+        "nik": _pick_biodata_val(expanded, ["guru_nik", "nik", "gtk_nik", "no_ktp"]),
+        "nrg": _pick_biodata_val(expanded, ["guru_nrg", "nrg"]),
+        "jk": jk_norm,
+        "tempat_lahir": _pick_biodata_val(expanded, ["guru_tempat", "guru_tempat_lahir", "tempat_lahir", "tmp_lahir"]),
+        "tgl_lahir": _pick_biodata_val(expanded, ["guru_tgllahir", "guru_tgl_lahir", "tgl_lahir", "tanggal_lahir"]),
+        "agama": _pick_biodata_val(expanded, ["guru_agama", "agama"]),
+        "status_pegawai": _pick_biodata_val(
+            expanded,
+            ["guru_kepegawaian", "status_kepegawaian", "status_pegawai", "kepegawaian", "sts_pegawai", "status_gtk"],
+        ),
+        "golongan": _pick_biodata_val(expanded, ["guru_golongan", "golongan", "pangkat_golongan", "pangkat"]),
+        "jabatan": jabatan_val,
+        "mapel": mapel_val,
+        "wali_kelas": wali_val,
+        "pendidikan": _pick_biodata_val(
+            expanded,
+            ["guru_pendidikan", "pendidikan_terakhir", "pendidikan", "jenjang_pendidikan", "ijazah"],
+        ),
+        "jurusan": _pick_biodata_val(expanded, ["guru_jurusan", "jurusan", "prodi", "program_studi"]),
+        "sertifikasi": _pick_biodata_val(expanded, ["guru_sertifikasi", "sertifikasi", "status_sertifikasi", "no_sertifikat"]),
+        "tmt": _pick_biodata_val(expanded, ["guru_tmt", "tmt", "tmt_awal", "tmt_mengajar", "tgl_masuk"]),
+        "alamat": _pick_biodata_val(expanded, ["guru_alamat", "alamat", "alamat_guru", "alamat_domisili"]),
+        "hp": _pick_biodata_val(
+            expanded,
+            ["guru_telpon", "guru_telepon", "guru_hp", "guru_nohp", "no_hp", "hp", "telpon", "telepon", "wa", "no_wa"],
+        ),
+        "email": _pick_biodata_val(expanded, ["guru_email", "email", "email_guru"]),
+        "username": _pick_biodata_val(expanded, ["guru_username", "username", "kode_guru", "user_login"]),
+    }
+
+
+def _write_guru_excel(rows: List[Dict[str, str]], dest_path: Path, sheet_title: str = "Data Guru Aktif") -> None:
+    """Write formatted active teacher detail rows to an .xlsx workbook."""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    clean_title = re.sub(r"[\\/*?:\[\]]+", "_", sheet_title).strip("_")[:31] or "Data Guru Aktif"
+    ws.title = clean_title
+
+    headers = [col[0] for col in GURU_EXCEL_COLUMNS]
+    ws.append(headers)
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF")
+    thin_side = Side(style="thin", color="D0D7DE")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.fill = header_fill
+        c.font = header_font
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = cell_border
+    ws.row_dimensions[1].height = 24
+
+    max_lens = [len(h) for h in headers]
+    for idx_r, row_dict in enumerate(rows, start=1):
+        excel_row = idx_r + 1
+        vals: List[Any] = []
+        for c_i, (_hdr, key, _is_text_id) in enumerate(GURU_EXCEL_COLUMNS):
+            val: Any = idx_r if key == "no" else (row_dict.get(key) or "")
+            vals.append(val)
+            s_len = len(str(val))
+            if s_len > max_lens[c_i]:
+                max_lens[c_i] = s_len
+        ws.append(vals)
+
+        for c_i, (_hdr, key, is_text_id) in enumerate(GURU_EXCEL_COLUMNS, start=1):
+            cell = ws.cell(row=excel_row, column=c_i)
+            cell.border = cell_border
+            if is_text_id:
+                cell.number_format = "@"
+            if key in ("no", "status", "jk"):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            else:
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+
+    for c_i, width_val in enumerate(max_lens, start=1):
+        col_letter = get_column_letter(c_i)
+        ws.column_dimensions[col_letter].width = max(10, min(42, width_val + 4))
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(rows) + 1)}"
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(dest_path)
+
+
+def _extract_teacher_list_from_json(payload: Any) -> List[Dict[str, Any]]:
+    """Extract a list of teacher-like dicts from an intercepted RDM JSON response."""
+    candidates: List[Any] = []
+    if isinstance(payload, list):
+        candidates = payload
+    elif isinstance(payload, dict):
+        for key in ("data", "guru", "gtk", "rows", "aaData", "result"):
+            val = payload.get(key)
+            if isinstance(val, list) and val:
+                candidates = val
+                break
+    if not candidates:
+        return []
+    sample_dicts = [x for x in candidates if isinstance(x, dict)]
+    if not sample_dicts:
+        return []
+    teacher_markers = (
+        "guru_nama", "nama_guru", "guru_nip", "guru_nuptk", "nuptk", "nip",
+        "guru_id", "id_guru", "guru_nik", "guru_npk", "pegid", "gtk_nama",
+        "guru_status", "guru_telpon", "guru_email",
+    )
+    first_keys = set()
+    for d in sample_dicts[:5]:
+        first_keys.update(str(k).lower() for k in d.keys())
+    if not any(m in first_keys for m in teacher_markers):
+        return []
+    return sample_dicts
+
+
+def _map_dom_header_to_teacher_dict(headers: List[str], cells: List[str], status_hint: str = "") -> Dict[str, Any]:
+    """Map HTML table headers and row cells into a generic teacher dict."""
+    row_dict: Dict[str, Any] = {}
+    for idx, raw_hdr in enumerate(headers):
+        val = cells[idx].strip() if idx < len(cells) else ""
+        if not val:
+            continue
+        h = re.sub(r"\s+", " ", raw_hdr).strip().lower()
+        if any(k in h for k in ("aksi", "action", "operasi", "pilihan", "edit", "hapus")):
+            continue
+        if h in ("no", "no.", "#"):
+            continue
+        if "nuptk" in h:
+            row_dict.setdefault("nuptk", val)
+        elif "nip" in h and "nuptk" not in h:
+            row_dict.setdefault("nip", val)
+        elif "npk" in h or "pegid" in h:
+            row_dict.setdefault("npk", val)
+        elif "nik" in h:
+            row_dict.setdefault("nik", val)
+        elif "nrg" in h:
+            row_dict.setdefault("nrg", val)
+        elif "nama" in h and "mapel" not in h and "kelas" not in h:
+            row_dict.setdefault("nama", val)
+        elif h in ("jk", "l/p", "lp") or "kelamin" in h or "gender" in h:
+            row_dict.setdefault("jk", val)
+        elif "tempat" in h and "lahir" in h:
+            row_dict.setdefault("tempat_lahir", val)
+        elif ("tgl" in h or "tanggal" in h) and "lahir" in h:
+            row_dict.setdefault("tgl_lahir", val)
+        elif "ttl" in h or ("tempat" in h and "tgl" in h):
+            parts = [p.strip() for p in val.split(",", 1)]
+            if len(parts) == 2:
+                row_dict.setdefault("tempat_lahir", parts[0])
+                row_dict.setdefault("tgl_lahir", parts[1])
+            else:
+                row_dict.setdefault("tempat_lahir", val)
+        elif "agama" in h:
+            row_dict.setdefault("agama", val)
+        elif "kepegawaian" in h or "pegawai" in h:
+            row_dict.setdefault("status_kepegawaian", val)
+        elif "golongan" in h or "pangkat" in h:
+            row_dict.setdefault("golongan", val)
+        elif "jabatan" in h or "tugas" in h:
+            row_dict.setdefault("jabatan", val)
+        elif "mapel" in h or "pelajaran" in h or "mengajar" in h:
+            row_dict.setdefault("mapel", val)
+        elif "wali" in h or "walas" in h:
+            row_dict.setdefault("wali_kelas", val)
+        elif "pendidikan" in h or "ijazah" in h:
+            row_dict.setdefault("pendidikan", val)
+        elif "jurusan" in h or "prodi" in h:
+            row_dict.setdefault("jurusan", val)
+        elif "sertifikasi" in h:
+            row_dict.setdefault("sertifikasi", val)
+        elif "tmt" in h:
+            row_dict.setdefault("tmt", val)
+        elif "alamat" in h:
+            row_dict.setdefault("alamat", val)
+        elif "hp" in h or "telp" in h or "telepon" in h or "wa" in h or "kontak" in h:
+            row_dict.setdefault("hp", val)
+        elif "email" in h or "mail" in h:
+            row_dict.setdefault("email", val)
+        elif "username" in h or "kode" in h:
+            row_dict.setdefault("username", val)
+        elif "status" in h or "aktif" in h:
+            row_dict.setdefault("status", val)
+    if status_hint and "status" not in row_dict:
+        row_dict["status"] = status_hint
+    return row_dict
+
+
+async def _fetch_active_teachers_from_rdm(
+    page: Any,
+    base_root: str,
+    use_apps_prefix: bool = True,
+    on_progress: Optional[Any] = None,
+    cancel_event: Optional[Any] = None,
+) -> Tuple[List[Dict[str, str]], int, int]:
+    """
+    Navigate to the RDM proktor teacher page, capture detailed teacher records
+    (via intercepted AJAX JSON, DataTables API, optional detail endpoint probe, and DOM fallback),
+    and return (active_rows, total_found, inactive_skipped).
+    """
+    if on_progress:
+        on_progress(0, 0, "Membuka halaman Data Guru di RDM...")
+
+    candidate_urls: List[str] = []
+    try:
+        sidebar_hrefs = await page.evaluate(
+            """() => {
+                const links = Array.from(document.querySelectorAll('a[href]'));
+                return links
+                    .map(a => ({ href: a.href || '', text: (a.innerText || '').trim().toLowerCase() }))
+                    .filter(x => {
+                        const h = x.href.toLowerCase();
+                        return (h.includes('/proktor/') && (h.includes('/guru') || h.includes('/gtk') || h.includes('/ptk')))
+                            || (x.text.includes('data guru') || x.text === 'guru' || x.text.includes('ptk'));
+                    })
+                    .filter(x => !x.href.toLowerCase().includes('/tambah') && !x.href.toLowerCase().includes('/hapus'))
+                    .map(x => x.href);
+            }"""
+        )
+        for u in sidebar_hrefs or []:
+            if u and u not in candidate_urls:
+                candidate_urls.append(u)
+    except Exception:
+        pass
+
+    prefixes = [f"{base_root}/apps/proktor", f"{base_root}/proktor"]
+    if not use_apps_prefix:
+        prefixes = [f"{base_root}/proktor", f"{base_root}/apps/proktor"]
+    for pref in prefixes:
+        for suffix in ("/guru", "/dataguru", "/gtk"):
+            u = f"{pref}{suffix}"
+            if u not in candidate_urls:
+                candidate_urls.append(u)
+
+    captured_json_rows: List[Dict[str, Any]] = []
+
+    async def _on_response(resp: Any) -> None:
+        try:
+            ct = (resp.headers.get("content-type") or "").lower()
+            url_l = (resp.url or "").lower()
+            if "json" not in ct and not any(k in url_l for k in ("guru", "gtk", "ptk", "data")):
+                return
+            if resp.status >= 400:
+                return
+            if any(k in url_l for k in ("datatingkat", "datasiswa", "kelas", "login", "notif")):
+                return
+            data = await resp.json()
+            extracted = _extract_teacher_list_from_json(data)
+            if extracted and len(extracted) >= len(captured_json_rows):
+                captured_json_rows.clear()
+                captured_json_rows.extend(extracted)
+        except Exception:
+            pass
+
+    page.on("response", _on_response)
+    loaded_url = ""
+    try:
+        for u in candidate_urls:
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+            try:
+                resp = await page.goto(u, wait_until="domcontentloaded", timeout=25000)
+                if not resp or resp.status >= 400:
+                    continue
+                await asyncio.sleep(1.5)
+                has_table_or_json = bool(captured_json_rows) or (
+                    await page.evaluate(
+                        """() => {
+                            const t = document.querySelector('table.dataTable, table');
+                            if (t && t.querySelectorAll('tbody tr').length > 0) return true;
+                            const body = (document.body ? document.body.innerText : '').toLowerCase();
+                            return body.includes('guru') && (body.includes('nuptk') || body.includes('nip') || body.includes('aktif'));
+                        }"""
+                    )
+                )
+                if has_table_or_json:
+                    loaded_url = u
+                    break
+            except Exception:
+                continue
+
+        if not loaded_url:
+            raise ValueError(
+                "Halaman Data Guru tidak ditemukan di RDM. Pastikan akun yang digunakan adalah akun Proktor/Operator."
+            )
+
+        # Wait briefly for AJAX table to finish loading
+        for _ in range(25):
+            if cancel_event and cancel_event.is_set():
+                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+            busy = await page.evaluate(
+                """() => {
+                    const proc = document.querySelector('.dataTables_processing');
+                    return !!(proc && proc.offsetParent !== null && getComputedStyle(proc).display !== 'none');
+                }"""
+            )
+            if not busy and (captured_json_rows or await page.locator("table tbody tr").count() > 0):
+                break
+            await asyncio.sleep(0.3)
+
+        # Try switching a status filter dropdown to "Aktif" if present and currently empty/non-specific
+        try:
+            filter_switched = await page.evaluate(
+                """() => {
+                    const sels = Array.from(document.querySelectorAll('select:not([name$="_length"])'));
+                    for (const s of sels) {
+                        const opts = Array.from(s.options);
+                        const aktifOpt = opts.find(o => {
+                            const t = (o.text || '').trim().toLowerCase();
+                            return t === 'aktif' || t === 'guru aktif' || t === 'status aktif';
+                        });
+                        if (aktifOpt && s.value !== aktifOpt.value) {
+                            s.value = aktifOpt.value;
+                            s.dispatchEvent(new Event('change', { bubbles: true }));
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            if filter_switched:
+                await asyncio.sleep(1.2)
+        except Exception:
+            pass
+
+        # Pull full dataset from DataTables JS API if available
+        raw_records: List[Dict[str, Any]] = []
+        dt_records = await page.evaluate(
+            """() => {
+                try {
+                    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.DataTable) {
+                        const tables = window.jQuery('table.dataTable');
+                        for (let i = 0; i < tables.length; i++) {
+                            const dt = window.jQuery(tables[i]).DataTable();
+                            if (dt && dt.rows) {
+                                const arr = dt.rows().data().toArray();
+                                if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'object' && !Array.isArray(arr[0])) {
+                                    return arr;
+                                }
+                            }
+                        }
+                    }
+                } catch (e) {}
+                return null;
+            }"""
+        )
+        if isinstance(dt_records, list) and dt_records:
+            raw_records = [x for x in dt_records if isinstance(x, dict)]
+        elif captured_json_rows:
+            raw_records = list(captured_json_rows)
+
+        # Fallback: scrape HTML table rows (setting DataTables length to All/-1 if possible)
+        dom_rows_data: List[Dict[str, Any]] = []
+        if not raw_records:
+            try:
+                await page.evaluate(
+                    """() => {
+                        const sel = document.querySelector('select[name$="_length"]');
+                        if (sel) {
+                            const opts = Array.from(sel.options);
+                            const allOpt = opts.find(o => o.value === '-1' || (o.text || '').toLowerCase().includes('semua') || (o.text || '').toLowerCase().includes('all'));
+                            if (allOpt) {
+                                sel.value = allOpt.value;
+                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                            } else if (opts.length > 0) {
+                                sel.value = opts[opts.length - 1].value;
+                                sel.dispatchEvent(new Event('change', { bubbles: true }));
+                            }
+                        }
+                    }"""
+                )
+                await asyncio.sleep(1.0)
+            except Exception:
+                pass
+
+            seen_dom_keys = set()
+            for _page_idx in range(30):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+                tbl_data = await page.evaluate(
+                    """() => {
+                        const table = document.querySelector('table.dataTable') || document.querySelector('table');
+                        if (!table) return { headers: [], rows: [] };
+                        const headers = Array.from(table.querySelectorAll('thead th')).map(th => (th.innerText || '').trim());
+                        const rows = Array.from(table.querySelectorAll('tbody tr')).map(tr => {
+                            if (tr.querySelector('.dataTables_empty')) return null;
+                            const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
+                            const rowText = (tr.innerText || '').trim();
+                            let tid = tr.getAttribute('data-id') || '';
+                            const actionEl = tr.querySelector('[data-id], button[onclick], a[onclick], a[href*="/edit"], a[href*="/detail"]');
+                            if (!tid && actionEl) {
+                                tid = actionEl.getAttribute('data-id') || '';
+                                if (!tid) {
+                                    const oc = actionEl.getAttribute('onclick') || '';
+                                    const m = oc.match(/['"]([A-Za-z0-9_=+\\/-]{2,})['"]/);
+                                    if (m) tid = m[1];
+                                }
+                                if (!tid) {
+                                    const hf = actionEl.getAttribute('href') || '';
+                                    const m2 = hf.match(/(?:edit|detail|biodata)\\/([^/?#]+)/i);
+                                    if (m2) tid = m2[1];
+                                }
+                            }
+                            return { cells, rowText, tid };
+                        }).filter(Boolean);
+                        return { headers, rows };
+                    }"""
+                )
+                headers = tbl_data.get("headers") or []
+                rows_list = tbl_data.get("rows") or []
+                for r in rows_list:
+                    cells = r.get("cells") or []
+                    row_sig = "|".join(cells[:5])
+                    if not row_sig or row_sig in seen_dom_keys:
+                        continue
+                    seen_dom_keys.add(row_sig)
+                    mapped = _map_dom_header_to_teacher_dict(headers, cells, status_hint="")
+                    mapped["_dom_text"] = r.get("rowText") or ""
+                    if r.get("tid"):
+                        mapped["_teacher_id"] = r["tid"]
+                    dom_rows_data.append(mapped)
+
+                # Advance pagination if Next button is enabled
+                moved_next = await page.evaluate(
+                    """() => {
+                        const nextBtn = document.querySelector('.paginate_button.next:not(.disabled), li.next:not(.disabled) a, a[aria-label="Next"]');
+                        if (!nextBtn) return false;
+                        const parent = nextBtn.closest('li, .paginate_button');
+                        if (parent && parent.classList.contains('disabled')) return false;
+                        nextBtn.click();
+                        return true;
+                    }"""
+                )
+                if not moved_next:
+                    break
+                await asyncio.sleep(0.8)
+
+            raw_records = dom_rows_data
+    finally:
+        try:
+            page.remove_listener("response", _on_response)
+        except Exception:
+            pass
+
+    if not raw_records:
+        raise ValueError("Tidak ada data guru yang berhasil dibaca dari halaman Data Guru RDM.")
+
+    # Filter active teachers first, and keep their IDs for optional detail endpoint enrichment
+    active_items: List[Tuple[Dict[str, Any], str, str]] = []
+    inactive_skipped = 0
+    for rec in raw_records:
+        dom_txt = str(rec.get("_dom_text") or "")
+        is_act, st_lbl = _is_teacher_active([rec], dom_text=dom_txt)
+        if not is_act:
+            inactive_skipped += 1
+            continue
+        tid = str(
+            rec.get("_teacher_id")
+            or rec.get("guru_id")
+            or rec.get("id_guru")
+            or rec.get("id")
+            or rec.get("enc_id")
+            or ""
+        ).strip()
+        # Strip HTML tags if tid came from rendered button HTML
+        if "<" in tid or "onclick" in tid.lower():
+            m_tid = re.search(r"['\"]([A-Za-z0-9_=+/\-]{2,})['\"]", tid)
+            tid = m_tid.group(1) if m_tid else ""
+        active_items.append((rec, st_lbl, tid))
+
+    if on_progress:
+        on_progress(
+            0,
+            len(active_items),
+            f"Ditemukan {len(active_items)} guru aktif dari total {len(raw_records)} data guru ({inactive_skipped} nonaktif dilewati).",
+        )
+
+    # Probe detail/edit JSON endpoint once using the first active teacher with an ID
+    detail_ep_template = ""
+    page_prefix = f"{base_root}/apps/proktor" if "/apps/" in (page.url or "") else f"{base_root}/proktor"
+    probe_templates = [
+        f"{page_prefix}/guru/detail/{{id}}",
+        f"{page_prefix}/guru/edit/{{id}}",
+        f"{page_prefix}/guru/getguru/{{id}}",
+        f"{page_prefix}/guru/getdata/{{id}}",
+        f"{page_prefix}/guru/biodata/{{id}}",
+        f"{page_prefix}/dataguru/detail/{{id}}",
+    ]
+    first_with_id = next((tid for (_r, _s, tid) in active_items if tid), "")
+    if first_with_id:
+        try:
+            probe_res = await asyncio.wait_for(
+                page.evaluate(
+                    """async ([tid, templates]) => {
+                        for (const tpl of templates) {
+                            const url = tpl.replace('{id}', encodeURIComponent(tid));
+                            try {
+                                const r = await fetch(url, {
+                                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                    credentials: 'same-origin'
+                                });
+                                if (!r.ok) continue;
+                                const ct = (r.headers.get('content-type') || '').toLowerCase();
+                                if (!ct.includes('json')) continue;
+                                const j = await r.json();
+                                const d = j && (j.data || j.guru || j);
+                                if (d && typeof d === 'object' && !Array.isArray(d) && Object.keys(d).length >= 3) {
+                                    return tpl;
+                                }
+                            } catch (e) {}
+                        }
+                        return '';
+                    }""",
+                    [first_with_id, probe_templates],
+                ),
+                timeout=20.0,
+            )
+            if isinstance(probe_res, str) and probe_res:
+                detail_ep_template = probe_res
+        except Exception:
+            pass
+
+    enriched_rows: List[Dict[str, str]] = []
+    total_act = len(active_items)
+    for idx_g, (rec, st_lbl, tid) in enumerate(active_items, start=1):
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+        sources: List[Dict[str, Any]] = [rec]
+        if detail_ep_template and tid:
+            try:
+                det_url = detail_ep_template.replace("{id}", tid)
+                det_data = await asyncio.wait_for(
+                    page.evaluate(
+                        """async (url) => {
+                            try {
+                                const r = await fetch(url, {
+                                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                    credentials: 'same-origin'
+                                });
+                                if (!r.ok) return null;
+                                const j = await r.json();
+                                return (j && typeof j === 'object') ? j : null;
+                            } catch (e) {
+                                return null;
+                            }
+                        }""",
+                        det_url,
+                    ),
+                    timeout=12.0,
+                )
+                if isinstance(det_data, dict):
+                    sources.insert(0, det_data)
+            except Exception:
+                pass
+            if on_progress and (idx_g == 1 or idx_g % 10 == 0 or idx_g == total_act):
+                on_progress(idx_g, total_act, f"Mengambil detail guru aktif ({idx_g}/{total_act})...")
+
+        row_norm = _extract_teacher_detail_row(sources, status_label=st_lbl)
+        if row_norm.get("nama") or row_norm.get("nip") or row_norm.get("nuptk") or row_norm.get("nik"):
+            enriched_rows.append(row_norm)
+
+    enriched_rows.sort(key=lambda r: (r.get("nama") or "").lower())
+    return enriched_rows, len(raw_records), inactive_skipped
+
+
 async def download_cetak_rapor_from_rdm(
     login_url: str,
     username: str,
@@ -2426,7 +3171,9 @@ async def download_cetak_rapor_from_rdm(
         "legger_detail": "Legger_Detail",
         "template_rdm": "Template_RDM",
         "biodata_siswa": "Biodata_Siswa",
+        "data_guru_aktif": "Data_Guru",
     }
+    class_doc_types = [dt for dt in doc_types if dt != "data_guru_aktif"]
 
     def _get_target_dir(doc_type: str, safe_cls: str) -> Path:
         doc_label = DOC_NAMES.get(doc_type, doc_type.capitalize())
@@ -2563,6 +3310,52 @@ async def download_cetak_rapor_from_rdm(
             on_progress(0, 0, "Melakukan autentikasi ke RDM...")
         init_ctx, init_page, target_page = await _open_cetakrapor_context()
 
+        # Optional one-shot export: Data Guru Aktif (not per-class)
+        if "data_guru_aktif" in doc_types:
+            current_url = init_page.url or ""
+            use_apps_pref = "/apps/" in current_url
+            if "/apps/" in current_url:
+                guru_base_root = current_url.split("/apps/")[0].rstrip("/")
+            elif "/proktor" in current_url:
+                guru_base_root = current_url.split("/proktor")[0].rstrip("/")
+            else:
+                guru_base_root = login_url.split("/login")[0].rstrip("/")
+
+            guru_rows, total_guru_found, guru_inactive_skipped = await _fetch_active_teachers_from_rdm(
+                init_page,
+                base_root=guru_base_root,
+                use_apps_prefix=use_apps_pref,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            guru_dir = output_dir if folder_structure == "class" else (output_dir / "Data_Guru")
+            guru_dest = guru_dir / "Data_Guru_Aktif.xlsx"
+            _write_guru_excel(guru_rows, guru_dest, sheet_title="Data Guru Aktif")
+            downloaded_files.append(str(guru_dest))
+            if on_progress:
+                on_progress(
+                    len(guru_rows),
+                    max(len(guru_rows), total_guru_found),
+                    f"Tersimpan: {guru_dest.name} ({len(guru_rows)} guru aktif, {guru_inactive_skipped} nonaktif dilewati)",
+                )
+            if not class_doc_types:
+                await init_ctx.close()
+                return {
+                    "output_dir": str(output_dir),
+                    "files": downloaded_files,
+                    "total_files": len(downloaded_files),
+                    "classes_processed": 0,
+                    "skipped_classes": 0,
+                    "guru_active_count": len(guru_rows),
+                    "guru_total_found": total_guru_found,
+                    "cancelled": False,
+                }
+            try:
+                await init_page.goto(target_page, wait_until="domcontentloaded", timeout=25000)
+                await asyncio.sleep(1.0)
+            except Exception:
+                pass
+
         # Ensure classes list
         classes_to_process = selected_classes
         if not classes_to_process:
@@ -2640,7 +3433,7 @@ async def download_cetak_rapor_from_rdm(
             nama_kelas = cls_info.get("nama_kelas") or cls_info.get("kelas_nama") or f"Kelas_{cls_info['kelas_id']}"
             safe_cls = re.sub(r"[^A-Za-z0-9._-]+", "_", nama_kelas).strip("_")
             if skip_existing:
-                missing_docs = [dt for dt in doc_types if not _is_doc_downloaded(dt, safe_cls)]
+                missing_docs = [dt for dt in class_doc_types if not _is_doc_downloaded(dt, safe_cls)]
                 if not missing_docs:
                     skipped_count += 1
                     classes_processed += 1
@@ -2648,7 +3441,7 @@ async def download_cetak_rapor_from_rdm(
                         on_progress(idx_c, total_classes, f"[{idx_c}/{total_classes}] [SKIP] Semua dokumen {nama_kelas} sudah ada.")
                     continue
             else:
-                missing_docs = list(doc_types)
+                missing_docs = list(class_doc_types)
             pending_items.append((idx_c, cls_info, missing_docs))
 
         if not pending_items:

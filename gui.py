@@ -958,6 +958,7 @@ class RDMGuiApp(ctk.CTk):
             "legger_detail": tk.BooleanVar(value=False),
             "template_rdm": tk.BooleanVar(value=False),
             "biodata_siswa": tk.BooleanVar(value=False),
+            "data_guru_aktif": tk.BooleanVar(value=False),
         }
         self.dl_classes_data: List[Dict[str, Any]] = []
         self.dl_class_vars: Dict[str, tk.BooleanVar] = {}
@@ -1776,10 +1777,10 @@ class RDMGuiApp(ctk.CTk):
         # Card 2: Document Selection
         card_doc = ctk.CTkFrame(page, corner_radius=12)
         card_doc.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        card_doc.grid_columnconfigure((0, 1, 2), weight=1)
+        card_doc.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         doc_hdr = ctk.CTkFrame(card_doc, fg_color="transparent")
-        doc_hdr.grid(row=0, column=0, columnspan=3, padx=16, pady=(10, 6), sticky="ew")
+        doc_hdr.grid(row=0, column=0, columnspan=4, padx=16, pady=(10, 6), sticky="ew")
         ctk.CTkLabel(doc_hdr, text="2. Pilih Dokumen RDM (Cetak Rapor Proktor)", font=self.font_h2).pack(side="left")
         ctk.CTkButton(
             doc_hdr,
@@ -1814,11 +1815,12 @@ class RDMGuiApp(ctk.CTk):
             ("legger_detail", "📊 Legger Detail Per Mapel (.xlsx)"),
             ("template_rdm", "📝 Template RDM (.xlsx)"),
             ("biodata_siswa", "👤 Biodata Siswa (.xlsx)"),
+            ("data_guru_aktif", "👨‍🏫 Data Guru Aktif (.xlsx)"),
         ]
-        total_doc_rows = (len(doc_items) + 2) // 3
+        total_doc_rows = (len(doc_items) + 3) // 4
         for idx, (key, text_lbl) in enumerate(doc_items):
-            r_pos = 1 + (idx // 3)
-            c_pos = idx % 3
+            r_pos = 1 + (idx // 4)
+            c_pos = idx % 4
             pad_b = (0, 10) if r_pos == total_doc_rows else (0, 4)
             ctk.CTkCheckBox(
                 card_doc,
@@ -3369,7 +3371,8 @@ class RDMGuiApp(ctk.CTk):
             return
 
         selected_classes: Optional[List[Dict[str, Any]]] = None
-        if self.dl_scope_var.get() == "selected":
+        needs_classes = any(dt != "data_guru_aktif" for dt in doc_types)
+        if needs_classes and self.dl_scope_var.get() == "selected":
             if not self.dl_classes_data:
                 messagebox.showwarning(
                     "Daftar Kelas Kosong",
@@ -4203,14 +4206,18 @@ class RDMGuiApp(ctk.CTk):
                         )
                         self.dl_status_var.set(f"Dibatalkan ({total_files} file tersimpan).")
                     else:
-                        self._dl_append_log(
-                            f"[SUCCESS] Download selesai! {total_files} file dari {cls_done} kelas tersimpan di {out_dir}.",
-                            "SUCCESS",
-                        )
+                        guru_cnt = payload.get("guru_active_count")
+                        if cls_done == 0 and guru_cnt is not None:
+                            summary_msg = f"Berhasil mengunduh {total_files} file ({guru_cnt} guru aktif)!"
+                            log_msg = f"[SUCCESS] Download selesai! {total_files} file ({guru_cnt} guru aktif) tersimpan di {out_dir}."
+                        else:
+                            summary_msg = f"Berhasil mengunduh {total_files} file dari {cls_done} kelas!"
+                            log_msg = f"[SUCCESS] Download selesai! {total_files} file dari {cls_done} kelas tersimpan di {out_dir}."
+                        self._dl_append_log(log_msg, "SUCCESS")
                         self.dl_status_var.set(f"Selesai: {total_files} file tersimpan.")
                         open_now = messagebox.askyesno(
                             "Download Selesai",
-                            f"Berhasil mengunduh {total_files} file dari {cls_done} kelas!\n\n"
+                            f"{summary_msg}\n\n"
                             f"Lokasi: {out_dir}\n\n"
                             "Buka folder hasil download sekarang?",
                         )
