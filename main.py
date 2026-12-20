@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.17"
+__version__ = "1.0.17.1"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -2387,6 +2387,7 @@ GURU_EXCEL_COLUMNS: List[Tuple[str, str, bool]] = [
     ("Jabatan / Tugas", "jabatan", False),
     ("Mata Pelajaran", "mapel", False),
     ("Wali Kelas", "wali_kelas", False),
+    ("Jam Mengajar", "jam_mengajar", False),
     ("Pendidikan Terakhir", "pendidikan", False),
     ("Jurusan / Prodi", "jurusan", False),
     ("Sertifikasi", "sertifikasi", False),
@@ -2431,6 +2432,7 @@ def _normalize_list_or_text(val: Any) -> str:
 def _is_teacher_active(sources: List[Dict[str, Any]], dom_text: str = "") -> Tuple[bool, str]:
     """Determine whether a teacher record is active (status aktif) from JSON fields or DOM text."""
     status_keys = [
+        "guru_aktif",
         "guru_status",
         "status_aktif",
         "sts_aktif",
@@ -2558,6 +2560,7 @@ def _extract_teacher_detail_row(sources: List[Dict[str, Any]], status_label: str
         "jabatan": jabatan_val,
         "mapel": mapel_val,
         "wali_kelas": wali_val,
+        "jam_mengajar": _pick_biodata_val(expanded, ["jam_mengajar", "jtm", "total_jam", "jumlah_jam"]),
         "pendidikan": _pick_biodata_val(
             expanded,
             ["guru_pendidikan", "pendidikan_terakhir", "pendidikan", "jenjang_pendidikan", "ijazah"],
@@ -2634,26 +2637,67 @@ def _write_guru_excel(rows: List[Dict[str, str]], dest_path: Path, sheet_title: 
     wb.save(dest_path)
 
 
+def _clean_rdm_html_cell(val: Any) -> str:
+    """Strip HTML tags and &nbsp; entities from RDM DataTables cell strings."""
+    if val is None:
+        return ""
+    s = str(val).replace("&nbsp;", " ")
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def _extract_teacher_list_from_json(payload: Any) -> List[Dict[str, Any]]:
-    """Extract a list of teacher-like dicts from an intercepted RDM JSON response."""
-    candidates: List[Any] = []
+    """Extract a list of normalized teacher dicts from an RDM proktor/guru/data JSON response."""
+    raw_items: List[Any] = []
     if isinstance(payload, list):
-        candidates = payload
+        raw_items = payload
     elif isinstance(payload, dict):
         for key in ("data", "guru", "gtk", "rows", "aaData", "result"):
             val = payload.get(key)
             if isinstance(val, list) and val:
-                candidates = val
+                raw_items = val
                 break
-    if not candidates:
+            if isinstance(val, dict) and val:
+                # RDM proktor/guru/data returns an object keyed by encrypted guru_id
+                raw_items = list(val.values())
+                break
+    if not raw_items:
         return []
-    sample_dicts = [x for x in candidates if isinstance(x, dict)]
+
+    sample_dicts = [x for x in raw_items if isinstance(x, dict)]
     if not sample_dicts:
         return []
+
+    # Unwrap RDM's { "0".."9", "dataEdit": { "edit": { guru_id, guru_nama, guru_aktif, ... } } } format
+    normalized: List[Dict[str, Any]] = []
+    has_rdm_data_edit = any(
+        isinstance(d.get("dataEdit"), dict) and isinstance(d["dataEdit"].get("edit"), dict)
+        for d in sample_dicts[:5]
+    )
+    if has_rdm_data_edit:
+        for d in sample_dicts:
+            de = d.get("dataEdit")
+            ed = de.get("edit") if isinstance(de, dict) else None
+            merged: Dict[str, Any] = dict(ed) if isinstance(ed, dict) else {}
+            # Merge table display columns confirmed from live RDM proktor/guru/data:
+            # 2=NUPTK, 3=Nama, 4=JK, 5=TTL, 6=Pendidikan, 7=Kode Login/Username, 8=Wali Kelas, 9=Jam Mengajar
+            col_user = _clean_rdm_html_cell(d.get("7"))
+            col_walas = _clean_rdm_html_cell(d.get("8"))
+            col_jam = _clean_rdm_html_cell(d.get("9"))
+            if col_user and not merged.get("username"):
+                merged["username"] = col_user
+            if col_walas and not merged.get("wali_kelas"):
+                merged["wali_kelas"] = col_walas
+            if col_jam and not merged.get("jam_mengajar"):
+                merged["jam_mengajar"] = col_jam
+            if merged:
+                normalized.append(merged)
+        return normalized
+
     teacher_markers = (
         "guru_nama", "nama_guru", "guru_nip", "guru_nuptk", "nuptk", "nip",
         "guru_id", "id_guru", "guru_nik", "guru_npk", "pegid", "gtk_nama",
-        "guru_status", "guru_telpon", "guru_email",
+        "guru_status", "guru_aktif", "guru_telpon", "guru_email",
     )
     first_keys = set()
     for d in sample_dicts[:5]:
@@ -3052,18 +3096,19 @@ async def _fetch_active_teachers_from_rdm(
             len(active_items),
             f"Ditemukan {len(active_items)} guru aktif dari total {len(raw_records)} data guru ({inactive_skipped} nonaktif dilewati).",
         )
-        if raw_records and not active_items:
-            sample_keys = sorted({str(k) for r in raw_records[:3] for k in r.keys() if not str(k).startswith("_")})
-            sample_status = sorted({
-                f"{k}={raw_records[0].get(k)!r}"
-                for k in ("guru_status", "status_aktif", "status", "aktif", "is_active")
-                if k in raw_records[0]
-            })
-            on_progress(
-                0,
-                0,
-                f"[DIAGNOSTIK] 0 guru lolos filter aktif. Status sampel: {', '.join(sample_status) or '-'} | Keys: {', '.join(sample_keys[:12])}",
-            )
+
+    if raw_records and not active_items:
+        sample_keys = sorted({str(k) for r in raw_records[:3] for k in r.keys() if not str(k).startswith("_")})
+        status_summary: List[str] = []
+        for sk in ("guru_aktif", "guru_status", "status_aktif", "sts_aktif", "status", "aktif", "is_active", "is_aktif", "active", "gtk_status", "status_guru"):
+            vals = sorted({str(r.get(sk)) for r in raw_records[:30] if sk in r and r.get(sk) is not None})
+            if vals:
+                status_summary.append(f"{sk}={vals[:5]}")
+        raise ValueError(
+            f"Ditemukan {len(raw_records)} data guru, tetapi 0 lolos filter status aktif.\n"
+            f"Nilai status terdeteksi: {', '.join(status_summary) or '-'}\n"
+            f"Nama field (keys): {', '.join(sample_keys[:20])}"
+        )
 
     # Probe detail/edit JSON endpoint once using the first active teacher with an ID
     detail_ep_template = ""
@@ -3148,6 +3193,13 @@ async def _fetch_active_teachers_from_rdm(
         row_norm = _extract_teacher_detail_row(sources, status_label=st_lbl)
         if row_norm.get("nama") or row_norm.get("nip") or row_norm.get("nuptk") or row_norm.get("nik"):
             enriched_rows.append(row_norm)
+
+    if active_items and not enriched_rows:
+        sample_keys = sorted({str(k) for r in raw_records[:3] for k in r.keys() if not str(k).startswith("_")})
+        raise ValueError(
+            f"Ditemukan {len(active_items)} guru aktif, tetapi kolom Nama/NIP/NUPTK/NIK tidak cocok dengan format RDM.\n"
+            f"Nama field (keys): {', '.join(sample_keys[:25])}"
+        )
 
     enriched_rows.sort(key=lambda r: (r.get("nama") or "").lower())
     return enriched_rows, len(raw_records), inactive_skipped

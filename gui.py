@@ -1304,7 +1304,7 @@ class RDMGuiApp(ctk.CTk):
     def _build_run_page(self):
         page = ctk.CTkFrame(self.content_area, fg_color="transparent")
         page.grid_columnconfigure(0, weight=1)
-        page.grid_rowconfigure(3, weight=1)
+        page.grid_rowconfigure(3, weight=1, minsize=170)
         self.pages["run"] = page
 
         # Card 1: Form & Data File
@@ -1662,7 +1662,7 @@ class RDMGuiApp(ctk.CTk):
     def _build_download_page(self):
         page = ctk.CTkFrame(self.content_area, fg_color="transparent")
         page.grid_columnconfigure(0, weight=1)
-        page.grid_rowconfigure(3, weight=1)
+        page.grid_rowconfigure(3, weight=1, minsize=170)
         self.pages["download"] = page
 
         # Card 1: Folder & Options
@@ -1892,9 +1892,13 @@ class RDMGuiApp(ctk.CTk):
             command=lambda: self._dl_set_all_classes(False),
         ).pack(side="left")
 
-        self.dl_classes_scroll = ctk.CTkScrollableFrame(card_cls, height=44, corner_radius=8)
+        self.dl_classes_scroll = ctk.CTkScrollableFrame(card_cls, height=48, corner_radius=8)
         self.dl_classes_scroll.grid(row=2, column=0, padx=16, pady=(0, 8), sticky="ew")
         self.dl_classes_scroll.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1)
+        try:
+            self.dl_classes_scroll._parent_canvas.configure(height=48)
+        except Exception:
+            pass
 
         ctk.CTkLabel(
             self.dl_classes_scroll,
@@ -1949,6 +1953,18 @@ class RDMGuiApp(ctk.CTk):
             text_color=("gray20", "gray85"),
             command=self._dl_clear_log,
         ).pack(side="right")
+
+        ctk.CTkButton(
+            dl_act_row,
+            text="📋 Copy Log",
+            height=34,
+            width=105,
+            font=self.font_body,
+            fg_color=("gray75", "gray28"),
+            hover_color=("gray65", "gray36"),
+            text_color=("gray10", "gray95"),
+            command=self._dl_copy_log,
+        ).pack(side="right", padx=(0, 6))
 
         self.dl_progress = ctk.CTkProgressBar(card_dl_log, mode="indeterminate", height=6)
         self.dl_progress.grid(row=1, column=0, padx=16, pady=(0, 4), sticky="ew")
@@ -3228,6 +3244,16 @@ class RDMGuiApp(ctk.CTk):
                 variable=var,
                 font=self.font_body,
             ).grid(row=r_idx, column=c_idx, padx=8, pady=4, sticky="w")
+
+    def _dl_copy_log(self):
+        content = self.dl_log_text.get("1.0", "end-1c").strip()
+        if not content:
+            messagebox.showinfo("Log Kosong", "Belum ada isi log untuk disalin.")
+            return
+        self.clipboard_clear()
+        self.clipboard_append(content)
+        self.update_idletasks()
+        self.dl_status_var.set("Log berhasil disalin ke clipboard.")
 
     def _dl_clear_log(self):
         self.dl_log_text.configure(state="normal")
