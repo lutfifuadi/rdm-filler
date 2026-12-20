@@ -39,7 +39,7 @@ TIMEOUT = int(os.getenv("TIMEOUT", "30000"))
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "auto").strip().lower()
 
 # App metadata
-__version__ = "1.0.16"
+__version__ = "1.0.17"
 __author__ = "Lutfi Fuadi Majid"
 __organization__ = "Hamiqeis Edukasi Digital"
 __copyright__ = f"© 2025 {__organization__} — Developed by {__author__}"
@@ -2748,248 +2748,277 @@ async def _fetch_active_teachers_from_rdm(
     and return (active_rows, total_found, inactive_skipped).
     """
     if on_progress:
-        on_progress(0, 0, "Membuka halaman Data Guru di RDM...")
+        on_progress(0, 0, "Mengambil data guru dari API RDM (proktor/guru/data)...")
 
-    candidate_urls: List[str] = []
-    try:
-        sidebar_hrefs = await page.evaluate(
-            """() => {
-                const links = Array.from(document.querySelectorAll('a[href]'));
-                return links
-                    .map(a => ({ href: a.href || '', text: (a.innerText || '').trim().toLowerCase() }))
-                    .filter(x => {
-                        const h = x.href.toLowerCase();
-                        return (h.includes('/proktor/') && (h.includes('/guru') || h.includes('/gtk') || h.includes('/ptk')))
-                            || (x.text.includes('data guru') || x.text === 'guru' || x.text.includes('ptk'));
-                    })
-                    .filter(x => !x.href.toLowerCase().includes('/tambah') && !x.href.toLowerCase().includes('/hapus'))
-                    .map(x => x.href);
-            }"""
-        )
-        for u in sidebar_hrefs or []:
-            if u and u not in candidate_urls:
-                candidate_urls.append(u)
-    except Exception:
-        pass
-
-    prefixes = [f"{base_root}/apps/proktor", f"{base_root}/proktor"]
-    if not use_apps_prefix:
-        prefixes = [f"{base_root}/proktor", f"{base_root}/apps/proktor"]
-    for pref in prefixes:
-        for suffix in ("/guru", "/dataguru", "/gtk"):
-            u = f"{pref}{suffix}"
-            if u not in candidate_urls:
-                candidate_urls.append(u)
-
-    captured_json_rows: List[Dict[str, Any]] = []
-
-    async def _on_response(resp: Any) -> None:
+    # 1. Primary path (confirmed in RDM source: ApiServer.get("proktor/guru/data") sends POST)
+    raw_records: List[Dict[str, Any]] = []
+    api_candidates = [
+        "proktor/guru/data",
+        f"{base_root}/proktor/guru/data",
+        f"{base_root}/apps/proktor/guru/data",
+    ]
+    for api_url in api_candidates:
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
         try:
-            ct = (resp.headers.get("content-type") or "").lower()
-            url_l = (resp.url or "").lower()
-            if "json" not in ct and not any(k in url_l for k in ("guru", "gtk", "ptk", "data")):
-                return
-            if resp.status >= 400:
-                return
-            if any(k in url_l for k in ("datatingkat", "datasiswa", "kelas", "login", "notif")):
-                return
-            data = await resp.json()
-            extracted = _extract_teacher_list_from_json(data)
-            if extracted and len(extracted) >= len(captured_json_rows):
-                captured_json_rows.clear()
-                captured_json_rows.extend(extracted)
-        except Exception:
-            pass
-
-    page.on("response", _on_response)
-    loaded_url = ""
-    try:
-        for u in candidate_urls:
-            if cancel_event and cancel_event.is_set():
-                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-            try:
-                resp = await page.goto(u, wait_until="domcontentloaded", timeout=25000)
-                if not resp or resp.status >= 400:
-                    continue
-                await asyncio.sleep(1.5)
-                has_table_or_json = bool(captured_json_rows) or (
-                    await page.evaluate(
-                        """() => {
-                            const t = document.querySelector('table.dataTable, table');
-                            if (t && t.querySelectorAll('tbody tr').length > 0) return true;
-                            const body = (document.body ? document.body.innerText : '').toLowerCase();
-                            return body.includes('guru') && (body.includes('nuptk') || body.includes('nip') || body.includes('aktif'));
-                        }"""
-                    )
-                )
-                if has_table_or_json:
-                    loaded_url = u
-                    break
-            except Exception:
-                continue
-
-        if not loaded_url:
-            raise ValueError(
-                "Halaman Data Guru tidak ditemukan di RDM. Pastikan akun yang digunakan adalah akun Proktor/Operator."
+            api_payload = await asyncio.wait_for(
+                page.evaluate(
+                    """async (url) => {
+                        try {
+                            const r = await fetch(url, {
+                                method: 'POST',
+                                headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                                credentials: 'same-origin'
+                            });
+                            if (!r.ok) return null;
+                            const txt = await r.text();
+                            if (!txt || !txt.trim().startsWith('{') && !txt.trim().startsWith('[')) return null;
+                            return JSON.parse(txt);
+                        } catch (e) {
+                            return null;
+                        }
+                    }""",
+                    api_url,
+                ),
+                timeout=20.0,
             )
-
-        # Wait briefly for AJAX table to finish loading
-        for _ in range(25):
-            if cancel_event and cancel_event.is_set():
-                raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-            busy = await page.evaluate(
-                """() => {
-                    const proc = document.querySelector('.dataTables_processing');
-                    return !!(proc && proc.offsetParent !== null && getComputedStyle(proc).display !== 'none');
-                }"""
-            )
-            if not busy and (captured_json_rows or await page.locator("table tbody tr").count() > 0):
+            extracted = _extract_teacher_list_from_json(api_payload)
+            if extracted:
+                raw_records = extracted
+                if on_progress:
+                    on_progress(0, len(raw_records), f"Berhasil membaca {len(raw_records)} data guru dari {api_url}.")
                 break
-            await asyncio.sleep(0.3)
+        except Exception:
+            continue
 
-        # Try switching a status filter dropdown to "Aktif" if present and currently empty/non-specific
+    # 2. Fallback: navigate to AngularJS SPA route (/apps/proktor/dataguru) and intercept responses
+    if not raw_records:
+        if on_progress:
+            on_progress(0, 0, "API langsung belum merespons, membuka halaman Data Guru di RDM...")
+
+        candidate_urls: List[str] = []
         try:
-            filter_switched = await page.evaluate(
+            sidebar_hrefs = await page.evaluate(
                 """() => {
-                    const sels = Array.from(document.querySelectorAll('select:not([name$="_length"])'));
-                    for (const s of sels) {
-                        const opts = Array.from(s.options);
-                        const aktifOpt = opts.find(o => {
-                            const t = (o.text || '').trim().toLowerCase();
-                            return t === 'aktif' || t === 'guru aktif' || t === 'status aktif';
-                        });
-                        if (aktifOpt && s.value !== aktifOpt.value) {
-                            s.value = aktifOpt.value;
-                            s.dispatchEvent(new Event('change', { bubbles: true }));
-                            return true;
-                        }
-                    }
-                    return false;
+                    const links = Array.from(document.querySelectorAll('a[href]'));
+                    return links
+                        .map(a => ({ href: a.href || '', text: (a.innerText || '').trim().toLowerCase() }))
+                        .filter(x => {
+                            const h = x.href.toLowerCase();
+                            return (h.includes('/proktor/') && (h.includes('/dataguru') || h.includes('/guru') || h.includes('/gtk') || h.includes('/ptk')))
+                                || (x.text.includes('data guru') || x.text === 'guru' || x.text.includes('ptk'));
+                        })
+                        .filter(x => !x.href.toLowerCase().includes('/tambah') && !x.href.toLowerCase().includes('/hapus'))
+                        .map(x => x.href);
                 }"""
             )
-            if filter_switched:
-                await asyncio.sleep(1.2)
+            for u in sidebar_hrefs or []:
+                if u and u not in candidate_urls:
+                    candidate_urls.append(u)
         except Exception:
             pass
 
-        # Pull full dataset from DataTables JS API if available
-        raw_records: List[Dict[str, Any]] = []
-        dt_records = await page.evaluate(
-            """() => {
-                try {
-                    if (window.jQuery && window.jQuery.fn && window.jQuery.fn.DataTable) {
-                        const tables = window.jQuery('table.dataTable');
-                        for (let i = 0; i < tables.length; i++) {
-                            const dt = window.jQuery(tables[i]).DataTable();
-                            if (dt && dt.rows) {
-                                const arr = dt.rows().data().toArray();
-                                if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'object' && !Array.isArray(arr[0])) {
-                                    return arr;
-                                }
-                            }
-                        }
-                    }
-                } catch (e) {}
-                return null;
-            }"""
-        )
-        if isinstance(dt_records, list) and dt_records:
-            raw_records = [x for x in dt_records if isinstance(x, dict)]
-        elif captured_json_rows:
-            raw_records = list(captured_json_rows)
+        prefixes = [f"{base_root}/apps/proktor", f"{base_root}/proktor"]
+        if not use_apps_prefix:
+            prefixes = [f"{base_root}/proktor", f"{base_root}/apps/proktor"]
+        for pref in prefixes:
+            for suffix in ("/dataguru", "/guru", "/gtk"):
+                u = f"{pref}{suffix}"
+                if u not in candidate_urls:
+                    candidate_urls.append(u)
 
-        # Fallback: scrape HTML table rows (setting DataTables length to All/-1 if possible)
-        dom_rows_data: List[Dict[str, Any]] = []
-        if not raw_records:
+        captured_json_rows: List[Dict[str, Any]] = []
+
+        async def _on_response(resp: Any) -> None:
             try:
-                await page.evaluate(
-                    """() => {
-                        const sel = document.querySelector('select[name$="_length"]');
-                        if (sel) {
-                            const opts = Array.from(sel.options);
-                            const allOpt = opts.find(o => o.value === '-1' || (o.text || '').toLowerCase().includes('semua') || (o.text || '').toLowerCase().includes('all'));
-                            if (allOpt) {
-                                sel.value = allOpt.value;
-                                sel.dispatchEvent(new Event('change', { bubbles: true }));
-                            } else if (opts.length > 0) {
-                                sel.value = opts[opts.length - 1].value;
-                                sel.dispatchEvent(new Event('change', { bubbles: true }));
-                            }
-                        }
-                    }"""
-                )
-                await asyncio.sleep(1.0)
+                ct = (resp.headers.get("content-type") or "").lower()
+                url_l = (resp.url or "").lower()
+                if "json" not in ct and not any(k in url_l for k in ("guru", "gtk", "ptk", "data")):
+                    return
+                if resp.status >= 400:
+                    return
+                if any(k in url_l for k in ("datatingkat", "datasiswa", "kelas", "login", "notif")):
+                    return
+                data = await resp.json()
+                extracted = _extract_teacher_list_from_json(data)
+                if extracted and len(extracted) >= len(captured_json_rows):
+                    captured_json_rows.clear()
+                    captured_json_rows.extend(extracted)
             except Exception:
                 pass
 
-            seen_dom_keys = set()
-            for _page_idx in range(30):
+        page.on("response", _on_response)
+        loaded_url = ""
+        try:
+            for u in candidate_urls:
                 if cancel_event and cancel_event.is_set():
                     raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
-                tbl_data = await page.evaluate(
+                try:
+                    resp = await page.goto(u, wait_until="domcontentloaded", timeout=25000)
+                    if not resp or resp.status >= 400:
+                        continue
+                    await asyncio.sleep(1.8)
+                    has_table_or_json = bool(captured_json_rows) or (
+                        await page.evaluate(
+                            """() => {
+                                const t = document.querySelector('table.dataTable, table');
+                                if (t && t.querySelectorAll('tbody tr').length > 0) return true;
+                                const body = (document.body ? document.body.innerText : '').toLowerCase();
+                                return body.includes('guru') && (body.includes('nuptk') || body.includes('nip') || body.includes('aktif'));
+                            }"""
+                        )
+                    )
+                    if has_table_or_json:
+                        loaded_url = u
+                        break
+                except Exception:
+                    continue
+
+            if not loaded_url:
+                raise ValueError(
+                    "Halaman Data Guru tidak ditemukan di RDM. Pastikan akun yang digunakan adalah akun Proktor/Operator."
+                )
+
+            # Wait briefly for AJAX table to finish loading
+            for _ in range(25):
+                if cancel_event and cancel_event.is_set():
+                    raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+                busy = await page.evaluate(
                     """() => {
-                        const table = document.querySelector('table.dataTable') || document.querySelector('table');
-                        if (!table) return { headers: [], rows: [] };
-                        const headers = Array.from(table.querySelectorAll('thead th')).map(th => (th.innerText || '').trim());
-                        const rows = Array.from(table.querySelectorAll('tbody tr')).map(tr => {
-                            if (tr.querySelector('.dataTables_empty')) return null;
-                            const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
-                            const rowText = (tr.innerText || '').trim();
-                            let tid = tr.getAttribute('data-id') || '';
-                            const actionEl = tr.querySelector('[data-id], button[onclick], a[onclick], a[href*="/edit"], a[href*="/detail"]');
-                            if (!tid && actionEl) {
-                                tid = actionEl.getAttribute('data-id') || '';
-                                if (!tid) {
-                                    const oc = actionEl.getAttribute('onclick') || '';
-                                    const m = oc.match(/['"]([A-Za-z0-9_=+\\/-]{2,})['"]/);
-                                    if (m) tid = m[1];
-                                }
-                                if (!tid) {
-                                    const hf = actionEl.getAttribute('href') || '';
-                                    const m2 = hf.match(/(?:edit|detail|biodata)\\/([^/?#]+)/i);
-                                    if (m2) tid = m2[1];
+                        const proc = document.querySelector('.dataTables_processing');
+                        return !!(proc && proc.offsetParent !== null && getComputedStyle(proc).display !== 'none');
+                    }"""
+                )
+                if not busy and (captured_json_rows or await page.locator("table tbody tr").count() > 0):
+                    break
+                await asyncio.sleep(0.3)
+
+            # Try reading AngularJS $rootScope.dataguru / DataTables JS API
+            ng_or_dt = await page.evaluate(
+                """() => {
+                    try {
+                        if (window.angular) {
+                            const el = document.querySelector('[ng-app], body');
+                            const sc = window.angular.element(el).scope();
+                            const rs = sc && sc.$root;
+                            if (rs && Array.isArray(rs.dataguru) && rs.dataguru.length > 0) {
+                                return rs.dataguru;
+                            }
+                        }
+                    } catch (e) {}
+                    try {
+                        if (window.jQuery && window.jQuery.fn && window.jQuery.fn.DataTable) {
+                            const tables = window.jQuery('table.dataTable');
+                            for (let i = 0; i < tables.length; i++) {
+                                const dt = window.jQuery(tables[i]).DataTable();
+                                if (dt && dt.rows) {
+                                    const arr = dt.rows().data().toArray();
+                                    if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'object' && !Array.isArray(arr[0])) {
+                                        return arr;
+                                    }
                                 }
                             }
-                            return { cells, rowText, tid };
-                        }).filter(Boolean);
-                        return { headers, rows };
-                    }"""
-                )
-                headers = tbl_data.get("headers") or []
-                rows_list = tbl_data.get("rows") or []
-                for r in rows_list:
-                    cells = r.get("cells") or []
-                    row_sig = "|".join(cells[:5])
-                    if not row_sig or row_sig in seen_dom_keys:
-                        continue
-                    seen_dom_keys.add(row_sig)
-                    mapped = _map_dom_header_to_teacher_dict(headers, cells, status_hint="")
-                    mapped["_dom_text"] = r.get("rowText") or ""
-                    if r.get("tid"):
-                        mapped["_teacher_id"] = r["tid"]
-                    dom_rows_data.append(mapped)
+                        }
+                    } catch (e) {}
+                    return null;
+                }"""
+            )
+            if isinstance(ng_or_dt, list) and ng_or_dt:
+                raw_records = [x for x in ng_or_dt if isinstance(x, dict)]
+            elif captured_json_rows:
+                raw_records = list(captured_json_rows)
 
-                # Advance pagination if Next button is enabled
-                moved_next = await page.evaluate(
-                    """() => {
-                        const nextBtn = document.querySelector('.paginate_button.next:not(.disabled), li.next:not(.disabled) a, a[aria-label="Next"]');
-                        if (!nextBtn) return false;
-                        const parent = nextBtn.closest('li, .paginate_button');
-                        if (parent && parent.classList.contains('disabled')) return false;
-                        nextBtn.click();
-                        return true;
-                    }"""
-                )
-                if not moved_next:
-                    break
-                await asyncio.sleep(0.8)
+            # DOM fallback
+            if not raw_records:
+                dom_rows_data: List[Dict[str, Any]] = []
+                try:
+                    await page.evaluate(
+                        """() => {
+                            const sel = document.querySelector('select[name$="_length"]');
+                            if (sel) {
+                                const opts = Array.from(sel.options);
+                                const allOpt = opts.find(o => o.value === '-1' || (o.text || '').toLowerCase().includes('semua') || (o.text || '').toLowerCase().includes('all'));
+                                if (allOpt) {
+                                    sel.value = allOpt.value;
+                                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                } else if (opts.length > 0) {
+                                    sel.value = opts[opts.length - 1].value;
+                                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                                }
+                            }
+                        }"""
+                    )
+                    await asyncio.sleep(1.0)
+                except Exception:
+                    pass
 
-            raw_records = dom_rows_data
-    finally:
-        try:
-            page.remove_listener("response", _on_response)
-        except Exception:
-            pass
+                seen_dom_keys = set()
+                for _page_idx in range(30):
+                    if cancel_event and cancel_event.is_set():
+                        raise asyncio.CancelledError("Download dibatalkan oleh pengguna.")
+                    tbl_data = await page.evaluate(
+                        """() => {
+                            const table = document.querySelector('table.dataTable') || document.querySelector('table');
+                            if (!table) return { headers: [], rows: [] };
+                            const headers = Array.from(table.querySelectorAll('thead th')).map(th => (th.innerText || '').trim());
+                            const rows = Array.from(table.querySelectorAll('tbody tr')).map(tr => {
+                                if (tr.querySelector('.dataTables_empty')) return null;
+                                const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText || '').trim());
+                                const rowText = (tr.innerText || '').trim();
+                                let tid = tr.getAttribute('data-id') || '';
+                                const actionEl = tr.querySelector('[data-id], button[onclick], a[onclick], a[href*="/edit"], a[href*="/detail"]');
+                                if (!tid && actionEl) {
+                                    tid = actionEl.getAttribute('data-id') || '';
+                                    if (!tid) {
+                                        const oc = actionEl.getAttribute('onclick') || '';
+                                        const m = oc.match(/['"]([A-Za-z0-9_=+\\/-]{2,})['"]/);
+                                        if (m) tid = m[1];
+                                    }
+                                    if (!tid) {
+                                        const hf = actionEl.getAttribute('href') || '';
+                                        const m2 = hf.match(/(?:edit|detail|biodata)\\/([^/?#]+)/i);
+                                        if (m2) tid = m2[1];
+                                    }
+                                }
+                                return { cells, rowText, tid };
+                            }).filter(Boolean);
+                            return { headers, rows };
+                        }"""
+                    )
+                    headers = tbl_data.get("headers") or []
+                    rows_list = tbl_data.get("rows") or []
+                    for r in rows_list:
+                        cells = r.get("cells") or []
+                        row_sig = "|".join(cells[:5])
+                        if not row_sig or row_sig in seen_dom_keys:
+                            continue
+                        seen_dom_keys.add(row_sig)
+                        mapped = _map_dom_header_to_teacher_dict(headers, cells, status_hint="")
+                        mapped["_dom_text"] = r.get("rowText") or ""
+                        if r.get("tid"):
+                            mapped["_teacher_id"] = r["tid"]
+                        dom_rows_data.append(mapped)
+
+                    moved_next = await page.evaluate(
+                        """() => {
+                            const nextBtn = document.querySelector('.paginate_button.next:not(.disabled), li.next:not(.disabled) a, a[aria-label="Next"]');
+                            if (!nextBtn) return false;
+                            const parent = nextBtn.closest('li, .paginate_button');
+                            if (parent && parent.classList.contains('disabled')) return false;
+                            nextBtn.click();
+                            return true;
+                        }"""
+                    )
+                    if not moved_next:
+                        break
+                    await asyncio.sleep(0.8)
+
+                raw_records = dom_rows_data
+        finally:
+            try:
+                page.remove_listener("response", _on_response)
+            except Exception:
+                pass
 
     if not raw_records:
         raise ValueError("Tidak ada data guru yang berhasil dibaca dari halaman Data Guru RDM.")
@@ -3023,6 +3052,18 @@ async def _fetch_active_teachers_from_rdm(
             len(active_items),
             f"Ditemukan {len(active_items)} guru aktif dari total {len(raw_records)} data guru ({inactive_skipped} nonaktif dilewati).",
         )
+        if raw_records and not active_items:
+            sample_keys = sorted({str(k) for r in raw_records[:3] for k in r.keys() if not str(k).startswith("_")})
+            sample_status = sorted({
+                f"{k}={raw_records[0].get(k)!r}"
+                for k in ("guru_status", "status_aktif", "status", "aktif", "is_active")
+                if k in raw_records[0]
+            })
+            on_progress(
+                0,
+                0,
+                f"[DIAGNOSTIK] 0 guru lolos filter aktif. Status sampel: {', '.join(sample_status) or '-'} | Keys: {', '.join(sample_keys[:12])}",
+            )
 
     # Probe detail/edit JSON endpoint once using the first active teacher with an ID
     detail_ep_template = ""
